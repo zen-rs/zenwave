@@ -21,8 +21,8 @@ use http::{HeaderValue, Method, header, uri::Scheme};
 use http_kit::{Body, Request};
 use http_kit_h1::{ClientConfig, ClientOutcome, RequestTarget, SendRequest, handshake_stream};
 use http_kit_io::{
-    BufResult, Dial, IntoInner, IoBuf, Read, ReadOwned, Resolve, SendFile, SpliceRead, SpliceWrite,
-    Split, TcpOptions, Timer, Write,
+    BufResult, Dial, IntoInner, IoBufExt, Read, ReadOwned, Resolve, SendFile, SpliceRead,
+    SpliceWrite, Split, TcpOptions, Timer, Write,
 };
 use http_kit_tls::{
     HandshakeError, TlsConnector, Transport as TlsTransport, rustls::pki_types::ServerName,
