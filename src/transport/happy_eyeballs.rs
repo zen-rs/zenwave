@@ -109,18 +109,76 @@ pub trait Dialer {
 }
 
 /// The async-io/async-net dialer the hyper backend and websockets use.
+///
+/// When [`Self::mptcp`] is enabled, dials `IPPROTO_MPTCP` on Linux via
+/// `zenpath` and `Network.framework` (`NwCompat`) on macOS/iOS.
 #[cfg(connector)]
-#[derive(Clone, Copy, Debug)]
-pub struct AsyncNet;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AsyncNet {
+    pub mptcp: zenpath::MptcpPolicy,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub waits_for_connectivity: bool,
+}
+
+#[cfg(connector)]
+impl AsyncNet {
+    pub fn for_transport(transport: &crate::Transport) -> Self {
+        Self {
+            mptcp: transport.mptcp(),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            waits_for_connectivity: transport.waits_for_connectivity(),
+        }
+    }
+}
 
 #[cfg(connector)]
 impl Dialer for AsyncNet {
-    type Stream = async_net::TcpStream;
+    type Stream = crate::transport::stream::RawTcp;
 
     async fn dial(&self, addr: SocketAddr) -> io::Result<Self::Stream> {
+        if self.mptcp.is_enabled() {
+            #[cfg(target_os = "linux")]
+            {
+                let connecting = zenpath::mptcp::linux::connect_nonblocking(addr, self.mptcp)?;
+                let stream = async_io::Async::new_nonblocking(connecting.stream)?;
+                stream.writable().await?;
+                if let Some(error) = stream.get_ref().take_error()? {
+                    return Err(error);
+                }
+                let stream = async_net::TcpStream::from(stream);
+                stream.set_nodelay(true)?;
+                return Ok(crate::transport::stream::RawTcp::Tcp(stream));
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                let conn = zenpath::mptcp::apple::NwConnection::connect_addr(
+                    addr,
+                    zenpath::mptcp::apple::NwConnectOptions {
+                        multipath: self.mptcp.service(),
+                        waits_for_connectivity: self.waits_for_connectivity,
+                        no_delay: true,
+                    },
+                )
+                .await
+                .map_err(io::Error::other)?;
+                return Ok(crate::transport::stream::RawTcp::Nw(
+                    zenpath::mptcp::compat::NwCompat::new(conn),
+                ));
+            }
+            #[cfg(all(
+                not(target_os = "linux"),
+                not(any(target_os = "macos", target_os = "ios"))
+            ))]
+            if self.mptcp.is_required() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Multipath TCP is not supported on this platform",
+                ));
+            }
+        }
         let stream = async_net::TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
-        Ok(stream)
+        Ok(crate::transport::stream::RawTcp::Tcp(stream))
     }
 
     async fn sleep_until(&self, deadline: Instant) {
@@ -1147,7 +1205,7 @@ mod tests {
     #[test]
     fn literal_ip_connect_does_not_report_opposite_family_resolution() {
         let resolver = Counting::default();
-        let error = smol::block_on(connect(&AsyncNet, &resolver, "127.0.0.1", 9))
+        let error = smol::block_on(connect(&AsyncNet::default(), &resolver, "127.0.0.1", 9))
             .expect_err("discard port should not accept connections in tests");
         let DialError::Attempts(failure) = error else {
             panic!("a literal IP is attempted, never resolved: {error:?}");

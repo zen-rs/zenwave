@@ -891,9 +891,11 @@ mod tests {
         let tcp = TcpStream::connect(address)
             .await
             .expect("test must connect");
-        let (mut sender, driver) = http1::handshake(HyperIo(Stream::Tcp(tcp)))
-            .await
-            .expect("h1 handshake must succeed");
+        let (mut sender, driver) = http1::handshake(HyperIo(Stream::Tcp(
+            crate::transport::stream::RawTcp::Tcp(tcp),
+        )))
+        .await
+        .expect("h1 handshake must succeed");
         thread::spawn(move || {
             let _ = async_io::block_on(driver);
         });

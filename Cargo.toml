@@ -193,7 +193,7 @@ embedded-tls-ecdsa = [
 # HTTP backends (native platforms only). At least one must be enabled.
 #
 # hyper over async-io/async-net. Needs a TLS engine (`rustls` or `native-tls`).
-hyper-backend = ["std", "getaddrinfo", "dep:executor-core", "dep:async-net", "dep:hyper", "dep:http-body-util", "dep:rustls-pki-types"]
+hyper-backend = ["std", "getaddrinfo", "dep:executor-core", "dep:async-net", "dep:hyper", "dep:http-body-util", "dep:rustls-pki-types", "zenpath?/futures-io"]
 # `getaddrinfo` as a resolver (`zenwave::dns::Getaddrinfo`), one thread per
 # query. Every backend that resolves names itself enables it; a native backend
 # over a resolver of the caller's own needs none of it.
@@ -251,6 +251,7 @@ native-backend = [
     "rustls-engine",
     "dep:executor-core",
     "dep:http-kit-io",
+    "http-kit-io/mptcp",
     "dep:http-kit-h1",
     "dep:http-kit-tls",
     "dep:rustls-pki-types",
@@ -289,7 +290,7 @@ hyper-rustls = ["hyper-backend", "rustls-ring"]
 hyper-native-tls = ["hyper-backend", "native-tls"]
 
 # Websocket support (async-tungstenite on native, web-sys WebSocket on wasm).
-ws = ["std", "getaddrinfo", "dep:async-tungstenite", "dep:async-net", "dep:hyper", "dep:http-body-util", "dep:rustls-pki-types"]
+ws = ["std", "getaddrinfo", "dep:async-tungstenite", "dep:async-net", "dep:hyper", "dep:http-body-util", "dep:rustls-pki-types", "zenpath?/futures-io"]
 
 # Cross-platform WebTransport client: W3C WebTransport API in browsers
 # (`wasm32-unknown-unknown`), `quinn` on `async-io` on desktop/mobile (reusing

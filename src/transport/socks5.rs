@@ -69,9 +69,10 @@ pub trait Handshake {
     fn recv(&mut self, len: usize) -> impl Future<Output = io::Result<Vec<u8>>>;
 }
 
-/// A `futures_io` stream: async-net's sockets.
+/// A `futures_io` stream: async-net's sockets or Apple `Network.framework`
+/// (`NwCompat`) streams.
 #[cfg(connector)]
-impl Handshake for async_net::TcpStream {
+impl Handshake for super::stream::RawTcp {
     async fn send(&mut self, bytes: Vec<u8>) -> io::Result<()> {
         futures_util::AsyncWriteExt::write_all(self, &bytes).await
     }
