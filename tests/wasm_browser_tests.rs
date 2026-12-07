@@ -206,9 +206,21 @@ mod wasm_tests {
         let top_err: zenwave::Error = scheme_err.into();
         assert_eq!(top_err.kind(), zenwave::error::ErrorKind::WebTransport);
 
-        let missing_host = connect_with("https:///wt", &zenwave::Transport::system(), cfg)
+        let invalid_authority =
+            connect_with("https:///wt", &zenwave::Transport::system(), cfg.clone())
+                .await
+                .expect_err("empty authority must be rejected");
+        assert!(matches!(
+            invalid_authority,
+            WebTransportError::InvalidUri(_)
+        ));
+
+        let missing_scheme = connect_with("/wt", &zenwave::Transport::system(), cfg)
             .await
-            .expect_err("missing host must be rejected");
-        assert!(matches!(missing_host, WebTransportError::InvalidTarget(_)));
+            .expect_err("relative URI without scheme must be rejected");
+        assert!(matches!(
+            missing_scheme,
+            WebTransportError::InvalidTarget(_)
+        ));
     }
 }
