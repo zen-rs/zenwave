@@ -12,8 +12,17 @@ use crate::dns::System;
 
 /// A runtime the native backend can start a driver thread on.
 pub trait Driver: NativeIo + Default + Send + 'static {
+    /// The `http-kit-io` implementation driven on this runtime's pool thread,
+    /// configured from [`Transport`].
+    type PoolIo: NativeIo + Send;
+
     /// The pool this runtime drives for `transport`, started on first use.
     fn pool(transport: &Transport) -> &PoolHandle;
+
+    /// Constructs the I/O implementation configured from `transport` (for
+    /// example its [`MptcpPolicy`](crate::MptcpPolicy)).
+    #[must_use]
+    fn from_transport(transport: &Transport) -> Self::PoolIo;
 
     /// Runs `future` to completion on the current thread, inside a new
     /// runtime.
@@ -41,12 +50,13 @@ fn start<D: Driver>(transport: &Transport, name: &'static str) -> PoolHandle {
     let resolver = System::new(transport);
     #[cfg(not(native_h3))]
     let resolver = Getaddrinfo;
+    let io = D::from_transport(transport);
     thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
-            D::block_on(pool::run(D::default(), resolver, weak, receiver)).unwrap_or_else(
-                |error| panic!("zenwave: cannot start the {name} runtime: {error}"),
-            );
+            D::block_on(pool::run(io, resolver, weak, receiver)).unwrap_or_else(|error| {
+                panic!("zenwave: cannot start the {name} runtime: {error}")
+            });
         })
         .unwrap_or_else(|error| panic!("zenwave: cannot spawn the native pool thread: {error}"));
     handle
@@ -58,8 +68,14 @@ pub use http_kit_io::compio::Compio;
 
 #[cfg(feature = "native-compio")]
 impl Driver for Compio {
+    type PoolIo = Self;
+
     fn pool(transport: &Transport) -> &PoolHandle {
         transport.native_compio(|| start::<Self>(transport, "zenwave-compio"))
+    }
+
+    fn from_transport(transport: &Transport) -> Self::PoolIo {
+        Self::default().with_mptcp(transport.mptcp())
     }
 
     fn block_on(future: impl Future<Output = ()> + 'static) -> io::Result<()> {
@@ -74,8 +90,14 @@ pub use http_kit_io::tokio::Tokio;
 
 #[cfg(feature = "native-tokio")]
 impl Driver for Tokio {
+    type PoolIo = http_kit_io::tokio::TokioMptcp;
+
     fn pool(transport: &Transport) -> &PoolHandle {
         transport.native_tokio(|| start::<Self>(transport, "zenwave-tokio"))
+    }
+
+    fn from_transport(transport: &Transport) -> Self::PoolIo {
+        Self.with_mptcp(transport.mptcp())
     }
 
     fn block_on(future: impl Future<Output = ()> + 'static) -> io::Result<()> {

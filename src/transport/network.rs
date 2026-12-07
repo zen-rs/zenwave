@@ -6,4 +6,6 @@
 //! `nw_path_monitor`) and Android (`ConnectivityManager`) with a manual trigger
 //! on every platform.
 
-pub use zenpath::{PathMonitor, PathSnapshot, PathStatus, PathWatcher};
+pub use zenpath::{
+    MptcpPolicy, MultipathService, PathMonitor, PathSnapshot, PathStatus, PathWatcher,
+};

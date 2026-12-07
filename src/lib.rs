@@ -144,7 +144,9 @@ pub use http_kit::*;
 pub use oauth2::OAuth2ClientCredentials;
 pub mod transport;
 #[cfg(reactor)]
-pub use transport::{PathMonitor, PathSnapshot, PathStatus, PathWatcher};
+pub use transport::{
+    MptcpPolicy, MultipathService, PathMonitor, PathSnapshot, PathStatus, PathWatcher,
+};
 #[cfg(native)]
 pub use transport::{Proxy, ProxyBuilder};
 pub use transport::{Transport, TransportBuilder};

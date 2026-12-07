@@ -5,7 +5,6 @@
 #[cfg(unix_socket)]
 use std::path::Path;
 
-use async_net::TcpStream;
 #[cfg(unix_socket)]
 use async_net::unix::UnixStream;
 
@@ -16,7 +15,7 @@ use super::{
     Transport, happy_eyeballs,
     route::{Route, route},
     socks5,
-    stream::Stream,
+    stream::{RawTcp, Stream},
     tunnel,
 };
 #[cfg(unix_socket)]
@@ -57,7 +56,7 @@ pub async fn connect(transport: &Transport, target: Target<'_>) -> Result<Connec
 
     match route(transport.proxy(), target)? {
         Route::Direct => {
-            let tcp = tcp(Hop::Origin, target.host, target.port).await?;
+            let tcp = tcp(transport, Hop::Origin, target.host, target.port).await?;
             let stream = finish(transport, target, tcp).await?;
             connection(stream, Via::Direct, target)
         }
@@ -65,7 +64,7 @@ pub async fn connect(transport: &Transport, target: Target<'_>) -> Result<Connec
             proxy,
             authorization,
         } => {
-            let tcp = tcp(Hop::Proxy, &proxy.host, proxy.port).await?;
+            let tcp = tcp(transport, Hop::Proxy, &proxy.host, proxy.port).await?;
             // Absolute-form requests to a forward proxy are HTTP/1.1, so the
             // TLS leg to the proxy offers no h2.
             let stream = if proxy.tls {
@@ -85,7 +84,7 @@ pub async fn connect(transport: &Transport, target: Target<'_>) -> Result<Connec
             authority,
             authorization,
         } => {
-            let tcp = tcp(Hop::Proxy, &proxy.host, proxy.port).await?;
+            let tcp = tcp(transport, Hop::Proxy, &proxy.host, proxy.port).await?;
             let via = (proxy.host.as_str(), proxy.port);
             let stream = if proxy.tls {
                 let to_proxy = transport
@@ -123,7 +122,7 @@ pub async fn connect(transport: &Transport, target: Target<'_>) -> Result<Connec
             credentials,
             resolve_remotely,
         } => {
-            let tcp = tcp(Hop::Proxy, &host, port).await?;
+            let tcp = tcp(transport, Hop::Proxy, &host, port).await?;
             let tcp = socks5::connect(
                 tcp,
                 &Getaddrinfo,
@@ -195,11 +194,7 @@ async fn unix_connect(
 }
 
 /// Wrap a TCP stream that already reaches the target in TLS when asked.
-async fn finish(
-    transport: &Transport,
-    target: Target<'_>,
-    tcp: TcpStream,
-) -> Result<Stream, Error> {
+async fn finish(transport: &Transport, target: Target<'_>, tcp: RawTcp) -> Result<Stream, Error> {
     if target.tls {
         Ok(Stream::Tls(Box::new(
             transport
@@ -213,8 +208,13 @@ async fn finish(
 }
 
 /// TCP to `host`:`port`, the `hop` of the route, raced over its addresses.
-async fn tcp(hop: Hop, host: &str, port: u16) -> Result<TcpStream, Error> {
-    happy_eyeballs::connect(&happy_eyeballs::AsyncNet, &Getaddrinfo, host, port)
-        .await
-        .map_err(|error| error.into_error(hop, host, port))
+async fn tcp(transport: &Transport, hop: Hop, host: &str, port: u16) -> Result<RawTcp, Error> {
+    happy_eyeballs::connect(
+        &happy_eyeballs::AsyncNet::for_transport(transport),
+        &Getaddrinfo,
+        host,
+        port,
+    )
+    .await
+    .map_err(|error| error.into_error(hop, host, port))
 }

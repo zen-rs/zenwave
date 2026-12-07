@@ -358,16 +358,87 @@ async fn dial_route<I: NativeIo, R: Resolve>(
         tunnel_plaintext: false,
         protocols,
     };
-    match route(transport.proxy(), target)? {
+    let selected = route(transport.proxy(), target)?;
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if transport.mptcp().is_enabled() {
+        let nw = http_kit_io::nw::NwDial::new(transport.mptcp())
+            .with_waits_for_connectivity(transport.waits_for_connectivity());
+        return dial_tcp_route(
+            io,
+            &NwIoDialer {
+                nw: &nw,
+                timer: io,
+                phase,
+            },
+            resolver,
+            tls,
+            origin,
+            protocols,
+            selected,
+            phase,
+        )
+        .await;
+    }
+
+    dial_tcp_route(
+        io,
+        &IoDialer { io, phase },
+        resolver,
+        tls,
+        origin,
+        protocols,
+        selected,
+        phase,
+    )
+    .await
+}
+
+/// Executes `selected` (every route except unix domain sockets) using `dialer`
+/// for TCP legs and `io` for timers, TLS, and HTTP framing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal route helper sharing dial_route's borrowed context"
+)]
+async fn dial_tcp_route<I, R, D>(
+    io: &I,
+    dialer: &D,
+    resolver: &R,
+    tls: &TlsConnectors,
+    origin: &Origin,
+    protocols: Protocols,
+    selected: Route,
+    phase: &Cell<ConnectPhase>,
+) -> Result<Dialed, Error>
+where
+    I: NativeIo,
+    R: Resolve,
+    D: Dialer<
+        Stream: Read
+                    + Write
+                    + TlsTransport
+                    + Split<ReadHalf: ReadOwned + SpliceRead, WriteHalf: SpliceWrite>,
+    >,
+{
+    let last = LastLeg { io, tls, phase };
+    match selected {
         Route::Direct => {
-            let tcp = tcp(io, resolver, Hop::Origin, &origin.host, origin.port, phase).await?;
+            let tcp = tcp(
+                dialer,
+                resolver,
+                Hop::Origin,
+                &origin.host,
+                origin.port,
+                phase,
+            )
+            .await?;
             last.finish_origin(origin, protocols, tcp).await
         }
         Route::Forward {
             proxy,
             authorization,
         } => {
-            let tcp = tcp(io, resolver, Hop::Proxy, &proxy.host, proxy.port, phase).await?;
+            let tcp = tcp(dialer, resolver, Hop::Proxy, &proxy.host, proxy.port, phase).await?;
             // Forward-proxy requests use HTTP/1.1 absolute-form, so the proxy
             // TLS leg never offers `h2`.
             last.finish(
@@ -384,7 +455,7 @@ async fn dial_route<I: NativeIo, R: Resolve>(
             authority,
             authorization,
         } => {
-            let tcp = tcp(io, resolver, Hop::Proxy, &proxy.host, proxy.port, phase).await?;
+            let tcp = tcp(dialer, resolver, Hop::Proxy, &proxy.host, proxy.port, phase).await?;
             let via = (proxy.host.as_str(), proxy.port);
             if proxy.tls {
                 // The proxy's session carries the HTTP/1.1 CONNECT tunnel, and
@@ -410,7 +481,7 @@ async fn dial_route<I: NativeIo, R: Resolve>(
             credentials,
             resolve_remotely,
         } => {
-            let tcp = tcp(io, resolver, Hop::Proxy, &host, port, phase).await?;
+            let tcp = tcp(dialer, resolver, Hop::Proxy, &host, port, phase).await?;
             phase.set(ConnectPhase::Proxy);
             let OwnedBytes(tcp) = socks5::connect(
                 OwnedBytes(tcp),
@@ -716,18 +787,47 @@ impl<R: Read + 'static, W: Write + 'static> Split for Rejoined<R, W> {
 }
 
 /// TCP to `host`:`port`, raced over its addresses (RFC 8305).
-async fn tcp<I: Dial + Timer, R: Resolve>(
-    io: &I,
+async fn tcp<D: Dialer, R: Resolve>(
+    dialer: &D,
     resolver: &R,
     hop: Hop,
     host: &str,
     port: u16,
     phase: &Cell<ConnectPhase>,
-) -> Result<I::Connection, Error> {
+) -> Result<D::Stream, Error> {
     phase.set(ConnectPhase::Resolve);
-    happy_eyeballs::connect(&IoDialer { io, phase }, resolver, host, port)
+    happy_eyeballs::connect(dialer, resolver, host, port)
         .await
         .map_err(|error| error.into_error(hop, host, port))
+}
+
+/// Happy eyeballs over Apple `Network.framework` (`http_kit_io::nw::NwDial`)
+/// for Multipath TCP, using the pool's `Timer` for race deadlines.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+struct NwIoDialer<'a, I> {
+    nw: &'a http_kit_io::nw::NwDial,
+    timer: &'a I,
+    phase: &'a Cell<ConnectPhase>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl<I: Timer> Dialer for NwIoDialer<'_, I> {
+    type Stream = http_kit_io::nw::NwStream;
+
+    async fn dial(&self, addr: SocketAddr) -> io::Result<Self::Stream> {
+        self.phase.set(ConnectPhase::Tcp);
+        // `NwDial::new` enables `TCP_NODELAY` (`nw_tcp_options_set_no_delay(true)`)
+        // before `nw_connection_start`.
+        self.nw.connect(addr).await
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> impl Future<Output = ()> {
+        self.timer.sleep_until(deadline)
+    }
+
+    fn attempt_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// Happy eyeballs over an `http-kit-io` implementation. Every connection

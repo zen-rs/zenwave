@@ -112,7 +112,9 @@ pub(crate) mod tls;
 mod tunnel;
 
 #[cfg(reactor)]
-pub use network::{PathMonitor, PathSnapshot, PathStatus, PathWatcher};
+pub use network::{
+    MptcpPolicy, MultipathService, PathMonitor, PathSnapshot, PathStatus, PathWatcher,
+};
 #[cfg(native)]
 pub use proxy::{Proxy, ProxyBuilder};
 
@@ -211,6 +213,10 @@ struct Inner {
     /// `NSURLSessionConfiguration.waitsForConnectivity` on Apple).
     #[cfg(reactor)]
     waits_for_connectivity: bool,
+    /// Multipath TCP policy applied to TCP dials (Linux `IPPROTO_MPTCP`, Apple
+    /// `Network.framework` / `NSURLSession`).
+    #[cfg(reactor)]
+    mptcp: MptcpPolicy,
     /// The native backend's pool on its own driver thread, one per runtime,
     /// started by the first `NativeBackend::new` over this transport.
     #[cfg(all(native_backend, feature = "native-compio"))]
@@ -397,6 +403,13 @@ impl Transport {
         self.inner.waits_for_connectivity
     }
 
+    /// The Multipath TCP policy configured on this transport.
+    #[cfg(reactor)]
+    #[must_use]
+    pub fn mptcp(&self) -> MptcpPolicy {
+        self.inner.mptcp
+    }
+
     /// Manually signals a network path transition (for platforms without an OS
     /// path monitor, VPN toggles, or deterministic tests): bumps the monitor's
     /// generation, wakes all watchers (including every `NativeBackend` pool),
@@ -534,6 +547,10 @@ impl fmt::Debug for Transport {
         debug.field("unix_socket", &self.inner.unix_socket);
         #[cfg(transport_timeouts)]
         debug.field("timeouts", &self.timeouts());
+        #[cfg(reactor)]
+        debug
+            .field("waits_for_connectivity", &self.inner.waits_for_connectivity)
+            .field("mptcp", &self.inner.mptcp);
         debug.finish_non_exhaustive()
     }
 }
@@ -573,6 +590,9 @@ pub struct TransportBuilder {
     /// Whether dials hold while offline waiting for connectivity.
     #[cfg(reactor)]
     waits_for_connectivity: bool,
+    /// Multipath TCP policy for TCP dials.
+    #[cfg(reactor)]
+    mptcp: MptcpPolicy,
 }
 
 #[cfg(all(test, tls_rustls))]
@@ -605,6 +625,10 @@ impl fmt::Debug for TransportBuilder {
         debug.field("timeouts", &self.timeouts);
         #[cfg(onecrl_refresh)]
         debug.field("onecrl_refresh", &self.onecrl.interval);
+        #[cfg(reactor)]
+        debug
+            .field("waits_for_connectivity", &self.waits_for_connectivity)
+            .field("mptcp", &self.mptcp);
         debug.finish_non_exhaustive()
     }
 }
@@ -636,6 +660,25 @@ impl TransportBuilder {
     #[must_use]
     pub const fn waits_for_connectivity(mut self, waits: bool) -> Self {
         self.waits_for_connectivity = waits;
+        self
+    }
+
+    /// Configure Multipath TCP (MPTCP) for TCP connections.
+    ///
+    /// - **Linux**: dials `IPPROTO_MPTCP` sockets on `HyperBackend` and
+    ///   `NativeBackend` (`compio` / `tokio`).
+    /// - **Apple (iOS / macOS)**: dials `Network.framework` (`nw_connection_t`)
+    ///   streams on `HyperBackend` and `NativeBackend` when enabled, and forwards
+    ///   [`MultipathService`] to `NSURLSessionConfiguration.multipathServiceType`
+    ///   on iOS `AppleBackend`.
+    ///
+    /// [`MptcpPolicy::Preferred`] falls back cleanly to standard single-path TCP
+    /// on kernels or platforms without MPTCP support; [`MptcpPolicy::Required`]
+    /// fails with an error instead. Default is [`MptcpPolicy::Disabled`].
+    #[cfg(reactor)]
+    #[must_use]
+    pub const fn mptcp(mut self, policy: MptcpPolicy) -> Self {
+        self.mptcp = policy;
         self
     }
 
@@ -920,6 +963,8 @@ impl TransportBuilder {
                     observed_generation: std::sync::atomic::AtomicU64::new(initial_generation),
                     #[cfg(reactor)]
                     waits_for_connectivity: self.waits_for_connectivity,
+                    #[cfg(reactor)]
+                    mptcp: self.mptcp,
                     #[cfg(all(native_backend, feature = "native-compio"))]
                     native_compio: std::sync::OnceLock::new(),
                     #[cfg(all(native_backend, feature = "native-tokio"))]

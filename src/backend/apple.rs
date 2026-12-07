@@ -131,6 +131,7 @@ impl AppleBackend {
                 &key,
                 self.transport.extra_roots(),
                 self.transport.waits_for_connectivity(),
+                self.transport.mptcp(),
             )?;
             let handle = session.handle();
             sessions.insert(key, session);
@@ -346,7 +347,19 @@ impl Session {
         key: &SessionKey,
         extra_roots: &[CertificateDer<'static>],
         waits_for_connectivity: bool,
+        mptcp: crate::MptcpPolicy,
     ) -> Result<Self, Error> {
+        #[cfg(not(target_os = "ios"))]
+        if mptcp.is_required() {
+            return Err(Error::exchange(
+                ExchangeFailure::Io,
+                Cause::Io(Arc::new(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "NSURLSession multipathServiceType is only available on iOS",
+                ))),
+            ));
+        }
+
         let anchors = extra_roots
             .iter()
             .map(|der| SecCertificate::from_der(der))
@@ -370,6 +383,19 @@ impl Session {
             let _: () = msg_send![*config, setHTTPShouldSetCookies: NO];
             let waits: BOOL = if waits_for_connectivity { YES } else { NO };
             let _: () = msg_send![*config, setWaitsForConnectivity: waits];
+            #[cfg(target_os = "ios")]
+            {
+                // Values from `NSURLSessionMultipathServiceType` in `Foundation/NSURLSession.h`
+                // (`API_AVAILABLE(ios(11.0)) API_UNAVAILABLE(macos, watchos, tvos)`).
+                let multipath_service_type: isize = match mptcp.service() {
+                    crate::MultipathService::Disabled => 0,
+                    crate::MultipathService::Handover => 1,
+                    crate::MultipathService::Interactive => 2,
+                    crate::MultipathService::Aggregate => 3,
+                    _ => 0,
+                };
+                let _: () = msg_send![*config, setMultipathServiceType: multipath_service_type];
+            }
             match key {
                 SessionKey::System => {}
                 SessionKey::Direct => {

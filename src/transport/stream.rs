@@ -13,18 +13,94 @@ use futures_io::{AsyncRead, AsyncWrite};
 
 use super::tls::{self, TlsStream};
 
+/// The underlying TCP byte stream: an `async-net` socket, or an Apple
+/// `Network.framework` (`nw_connection_t`) stream when MPTCP is enabled.
+pub enum RawTcp {
+    Tcp(TcpStream),
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    Nw(zenpath::mptcp::compat::NwCompat),
+}
+
+impl fmt::Debug for RawTcp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(_) => f.write_str("RawTcp::Tcp"),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Self::Nw(_) => f.write_str("RawTcp::Nw"),
+        }
+    }
+}
+
+impl Unpin for RawTcp {}
+
+impl AsyncRead for RawTcp {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Self::Nw(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RawTcp {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Self::Nw(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Tcp(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Self::Nw(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Self::Nw(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(stream) => Pin::new(stream).poll_close(cx),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Self::Nw(stream) => Pin::new(stream).poll_close(cx),
+        }
+    }
+}
+
 /// A connected stream: plain TCP or a unix domain socket, TLS over either,
 /// or TLS to the target inside TLS to an HTTPS proxy.
 pub enum Stream {
-    Tcp(TcpStream),
+    Tcp(RawTcp),
     /// Plaintext on a unix domain socket.
     #[cfg(unix_socket)]
     Unix(UnixStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls(Box<TlsStream<RawTcp>>),
     /// TLS on a unix domain socket.
     #[cfg(unix_socket)]
     TlsOverUnix(Box<TlsStream<UnixStream>>),
-    TlsOverTls(Box<TlsStream<TlsStream<TcpStream>>>),
+    TlsOverTls(Box<TlsStream<TlsStream<RawTcp>>>),
 }
 
 impl fmt::Debug for Stream {
