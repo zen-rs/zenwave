@@ -332,7 +332,6 @@ async fn dial_route<I: NativeIo, R: Resolve>(
     phase: &Cell<ConnectPhase>,
 ) -> Result<Dialed, Error> {
     let secure = origin.scheme == Scheme::HTTPS;
-    let last = LastLeg { io, tls, phase };
 
     #[cfg(unix_socket)]
     if let Some(path) = transport.unix_socket() {
@@ -348,7 +347,9 @@ async fn dial_route<I: NativeIo, R: Resolve>(
                 },
             )
         })?;
-        return last.finish_origin(origin, protocols, unix).await;
+        return LastLeg { io, tls, phase }
+            .finish_origin(origin, protocols, unix)
+            .await;
     }
 
     let target = Target {
