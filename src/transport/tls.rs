@@ -129,7 +129,7 @@ mod engine {
     #[derive(Clone)]
     pub struct TlsConnector {
         /// The ALPN-less base configuration; QUIC clones it and sets `h3`.
-        #[cfg(http3)]
+        #[cfg(quic_endpoint)]
         base: Arc<ClientConfig>,
         /// The `http/1.1` configuration, which the native backend hands to
         /// `http-kit-tls` as is.
@@ -165,9 +165,10 @@ mod engine {
             #[cfg(test)] wrap: Option<VerifierWrap>,
         ) -> Result<Self, Error> {
             #[cfg(ring)]
-            let provider = CryptoProvider::get_default()
-                .cloned()
-                .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+            let provider = CryptoProvider::get_default().cloned().unwrap_or_else(|| {
+                #[allow(deprecated)]
+                Arc::new(rustls::crypto::ring::default_provider())
+            });
             #[cfg(not(ring))]
             let provider = CryptoProvider::get_default().cloned().ok_or_else(|| {
                 Error::tls_config(Cause::Detail(String::from(
@@ -210,7 +211,7 @@ mod engine {
                 http2_or_http1: futures_rustls::TlsConnector::from(with_alpn(
                     Protocols::Http2OrHttp1,
                 )),
-                #[cfg(http3)]
+                #[cfg(quic_endpoint)]
                 base: Arc::new(base),
                 #[cfg(native_backend)]
                 http1_config: Arc::clone(&http1),
@@ -247,9 +248,9 @@ mod engine {
             &self.http2_or_http1_config
         }
 
-        /// The shared client configuration; `transport::quic` clones it with
-        /// ALPN `h3` for QUIC connections.
-        #[cfg(http3)]
+        /// The shared client configuration; `transport::quic` and WebTransport
+        /// clone it with ALPN `h3` for QUIC connections.
+        #[cfg(quic_endpoint)]
         pub const fn client_config(&self) -> &Arc<ClientConfig> {
             &self.base
         }

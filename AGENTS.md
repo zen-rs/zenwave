@@ -110,7 +110,7 @@ src/
     dns.rs        — HTTPS/SVCB record lookup for HTTP/3 discovery (RFC 9460)
     dns/runtime.rs — hickory RuntimeProvider on async-io/async-net
     dns/android.rs — android.net.DnsResolver.rawQuery over JNI
-    quic.rs       — quinn::Runtime on async-io, shared QUIC endpoint (http3 feature)
+    quic.rs       — quinn::Runtime on async-io, shared QUIC endpoint (http3 and webtransport features)
     android.rs    — hands the JVM from ndk-context to the platform verifier
   ext.rs          — ResponseExt trait (into_json, into_string, etc.)
   cache.rs        — HTTP caching middleware (Cache-Control, ETag)
@@ -123,6 +123,7 @@ src/
   status.rs       — ErrorForStatus: the opt-in layer turning 4xx/5xx into
                     Error::Http (backends return every status as Ok)
   websocket.rs    — cross-platform WebSocket client
+  webtransport/   — cross-platform WebTransport client (browser W3C API, native quinn, native_h3/WASI http-kit-h3)
   multipart.rs    — multipart/form-data
   error.rs        — error types
 tests/

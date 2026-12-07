@@ -95,7 +95,7 @@ minreq = { version = "3.0.0", optional = true, default-features = false, feature
 # store (`rustls-platform-verifier`), websockets, HTTP/2 and HTTP/3. On wasm32
 # the built-in Fetch backend is always used and none of the native features
 # apply.
-default = ["std", "cookie", "hyper-backend", "rustls-ring", "ws", "http2", "http3", "onecrl", "public-suffix"]
+default = ["std", "cookie", "hyper-backend", "rustls-ring", "ws", "webtransport", "http2", "http3", "onecrl", "public-suffix"]
 
 # Standard library support and OS/host middleware (`Cache`, `reader_body`,
 # `form`). Disabled on `no_std + alloc` embedded targets.
@@ -289,6 +289,19 @@ hyper-native-tls = ["hyper-backend", "native-tls"]
 
 # Websocket support (async-tungstenite on native, web-sys WebSocket on wasm).
 ws = ["std", "getaddrinfo", "dep:async-tungstenite", "dep:async-net", "dep:hyper", "dep:http-body-util", "dep:rustls-pki-types"]
+
+# Cross-platform WebTransport client: W3C WebTransport API in browsers
+# (`wasm32-unknown-unknown`), `quinn` on `async-io` on desktop/mobile (reusing
+# `Transport`'s QUIC endpoint and rustls verifier), and `http-kit-h3` on
+# `native-backend` + `native-http3` (including WASI `wasm32-wasip2`/`wasip3`).
+webtransport = [
+    "http-kit/wt",
+    "dep:bytes",
+    "dep:sha2",
+    "dep:quinn",
+    "dep:async-net",
+    "dep:socket2",
+]
 
 # HTTP/3 over QUIC for the hyper backend. QUIC needs a QUIC-capable TLS
 # library, so it requires the `rustls` engine with `ring`.

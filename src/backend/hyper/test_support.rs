@@ -209,6 +209,7 @@ impl TlsServer {
         handshake_delay: Duration,
     ) -> Self {
         let (leaf, key) = ca.leaf();
+        #[allow(deprecated)]
         let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_safe_default_protocol_versions()
             .expect("protocol versions")
@@ -295,6 +296,7 @@ impl TlsServer {
     #[cfg(feature = "http2")]
     pub(crate) fn serve_goaway(ca: &TestCa, plan: GoAway) -> Self {
         let (leaf, key) = ca.leaf();
+        #[allow(deprecated)]
         let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_safe_default_protocol_versions()
             .expect("protocol versions")
@@ -610,6 +612,7 @@ impl H3Server {
     /// Start an h3 server with a leaf certificate signed by `ca`.
     pub(crate) fn start(ca: &TestCa) -> Self {
         let (leaf_der, key) = ca.leaf();
+        #[allow(deprecated)]
         let mut tls =
             rustls::ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
                 .with_protocol_versions(&[&rustls::version::TLS13])
@@ -911,6 +914,7 @@ mod tests {
         roots
             .add(ca.ca_der.clone())
             .expect("test CA must be a valid root");
+        #[allow(deprecated)]
         let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_safe_default_protocol_versions()
             .expect("protocol versions")

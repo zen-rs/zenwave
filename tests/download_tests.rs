@@ -1017,6 +1017,7 @@ fn dedicated_connection_mode_opens_multiple_tcp_connections_against_h2_server() 
     leaf_params.not_after = now + TimeDelta::days(365);
     let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
 
+    #[allow(deprecated)]
     let mut tls_cfg = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
