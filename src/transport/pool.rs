@@ -11,7 +11,8 @@
 //! additional fields.
 
 #[cfg(feature = "http2")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     fmt,
@@ -42,6 +43,10 @@ pub use super::route::{IDLE_TIMEOUT, MAX_H1_PER_ORIGIN};
 pub struct Pool {
     origins: Mutex<HashMap<Origin, Arc<OriginEntry>>>,
     idle_timeout: Duration,
+    /// Monotonic network generation; bumped whenever the active network path
+    /// switches so pre-switch idle/pooled connections are evicted and not
+    /// parked back into the pool.
+    generation: AtomicU64,
 }
 
 pub use super::route::Origin;
@@ -82,6 +87,8 @@ pub struct OriginEntry {
     /// Held while dialing an origin that is or may be h2, so concurrent first
     /// requests open one connection instead of N.
     dialing: Arc<async_lock::Mutex<()>>,
+    /// Current network generation mirrored from [`Pool::generation`].
+    generation: AtomicU64,
 }
 
 /// The in-flight HTTPS record lookup [`OriginEntry::begin_h3_discovery`]
@@ -109,7 +116,7 @@ impl Drop for DiscoveryGuard {
 }
 
 impl OriginEntry {
-    fn new(origin: &Origin, #[cfg(http3)] idle_timeout: Duration) -> Self {
+    fn new(origin: &Origin, generation: u64, #[cfg(http3)] idle_timeout: Duration) -> Self {
         Self {
             h1_idle: Mutex::new(Vec::new()),
             h1_slots: Arc::new(Semaphore::new(MAX_H1_PER_ORIGIN)),
@@ -123,6 +130,7 @@ impl OriginEntry {
             #[cfg(http3)]
             knowledge: Mutex::new(H3Knowledge::new(origin.port)),
             dialing: Arc::new(async_lock::Mutex::new(())),
+            generation: AtomicU64::new(generation),
         }
     }
 
@@ -382,6 +390,7 @@ pub struct H1Lease {
     entry: Arc<OriginEntry>,
     via: Via,
     permit: SemaphoreGuardArc,
+    generation: u64,
 }
 
 impl H1Lease {
@@ -418,11 +427,13 @@ impl H1Lease {
             entry,
             via,
             permit,
+            generation,
         } = self;
         // The lock is never held across an await, so a healthy connection is
         // always parked — never dropped because the mutex happened to be
-        // contended.
-        if !sender.is_closed() {
+        // contended. Connections opened before a network switch are discarded
+        // instead of parked onto the new path.
+        if !sender.is_closed() && generation == entry.generation.load(Ordering::Acquire) {
             entry
                 .h1_idle
                 .lock()
@@ -451,6 +462,7 @@ impl fmt::Debug for H1Lease {
 pub struct DialPermit {
     entry: Arc<OriginEntry>,
     hold: DialHold,
+    generation: u64,
 }
 
 #[cfg(http3)]
@@ -484,6 +496,29 @@ impl Pool {
         Self {
             origins: Mutex::new(HashMap::new()),
             idle_timeout: IDLE_TIMEOUT,
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    /// Evicts stale idle HTTP/1.1 and pooled HTTP/2 connections and clears
+    /// stale HTTP/3 discovery backoff after a network transition to
+    /// `generation`. Live HTTP/3 connections are left for `quinn::Endpoint::rebind`
+    /// to migrate.
+    pub(crate) fn on_network_change(&self, generation: u64) {
+        self.generation.store(generation, Ordering::Release);
+        let origins = self.origins.lock().expect("pool state poisoned");
+        for entry in origins.values() {
+            entry.generation.store(generation, Ordering::Release);
+            entry.h1_idle.lock().expect("pool state poisoned").clear();
+            #[cfg(feature = "http2")]
+            {
+                let h2_handle = entry.h2.lock().expect("pool state poisoned").take();
+                if let Some(handle) = h2_handle {
+                    handle.flag_going_away();
+                }
+            }
+            #[cfg(http3)]
+            entry.knowledge().reset_for_network_change();
         }
     }
 
@@ -515,10 +550,12 @@ impl Pool {
                     }
                     match entry.h3_candidate(Instant::now()) {
                         Some(h3_port) => {
+                            let generation = entry.generation.load(Ordering::Acquire);
                             return Checkout::Dial {
                                 permit: DialPermit {
                                     entry,
                                     hold: DialHold::Coalesced(dialing),
+                                    generation,
                                 },
                                 h3_port: Some(h3_port),
                             };
@@ -547,10 +584,12 @@ impl Pool {
                 // is reusable, or with the dial's permit otherwise.
                 let permit = entry.h1_slots.acquire_arc().await;
                 if !pooled {
+                    let generation = entry.generation.load(Ordering::Acquire);
                     return Checkout::Dial {
                         permit: DialPermit {
                             entry,
                             hold: DialHold::H1(permit),
+                            generation,
                         },
                         #[cfg(http3)]
                         h3_port: None,
@@ -559,10 +598,12 @@ impl Pool {
                 match self.lease_idle(&entry, permit).await {
                     Ok(lease) => return Checkout::H1(lease),
                     Err(permit) => {
+                        let generation = entry.generation.load(Ordering::Acquire);
                         return Checkout::Dial {
                             permit: DialPermit {
                                 entry,
                                 hold: DialHold::H1(permit),
+                                generation,
                             },
                             #[cfg(http3)]
                             h3_port: None,
@@ -587,10 +628,12 @@ impl Pool {
                 drop(dialing);
                 continue;
             }
+            let generation = entry.generation.load(Ordering::Acquire);
             return Checkout::Dial {
                 permit: DialPermit {
                     entry,
                     hold: DialHold::Coalesced(dialing),
+                    generation,
                 },
                 #[cfg(http3)]
                 h3_port: None,
@@ -606,6 +649,7 @@ impl Pool {
         via: Via,
     ) -> H1Lease {
         let entry = permit.entry;
+        let generation = permit.generation;
         *entry.protocol.lock().expect("pool state poisoned") = Some(Protocol::Http1);
         let slot = match permit.hold {
             DialHold::H1(slot) => slot,
@@ -621,6 +665,7 @@ impl Pool {
             entry,
             via,
             permit: slot,
+            generation,
         }
     }
 
@@ -639,10 +684,12 @@ impl Pool {
     #[cfg(feature = "http2")]
     pub fn insert_h2(permit: DialPermit, sender: http2::SendRequest<http_kit::Body>) {
         *permit.entry.protocol.lock().expect("pool state poisoned") = Some(Protocol::Http2);
-        *permit.entry.h2.lock().expect("pool state poisoned") = Some(H2Handle {
-            sender,
-            going_away: Arc::new(AtomicBool::new(false)),
-        });
+        if permit.generation == permit.entry.generation.load(Ordering::Acquire) {
+            *permit.entry.h2.lock().expect("pool state poisoned") = Some(H2Handle {
+                sender,
+                going_away: Arc::new(AtomicBool::new(false)),
+            });
+        }
         // Idle h1 connections the dial replaces can never be checked out
         // again; drop them rather than leaving their drivers parked.
         permit
@@ -664,6 +711,7 @@ impl Pool {
         }
         let entry = Arc::new(OriginEntry::new(
             origin,
+            self.generation.load(Ordering::Acquire),
             #[cfg(http3)]
             self.idle_timeout,
         ));
@@ -683,12 +731,12 @@ impl Pool {
         permit: SemaphoreGuardArc,
     ) -> Result<H1Lease, SemaphoreGuardArc> {
         loop {
-            let idle = {
+            let (idle, generation) = {
                 let mut idle = entry.h1_idle.lock().expect("pool state poisoned");
                 idle.retain(|idle| {
                     !idle.sender.is_closed() && idle.idle_since.elapsed() < self.idle_timeout
                 });
-                idle.pop()
+                (idle.pop(), entry.generation.load(Ordering::Acquire))
             };
             let Some(IdleH1 {
                 mut sender, via, ..
@@ -705,6 +753,7 @@ impl Pool {
                     entry: entry.clone(),
                     via,
                     permit,
+                    generation,
                 });
             }
         }
@@ -931,6 +980,7 @@ mod tests {
             let pool = Pool {
                 origins: Mutex::new(HashMap::new()),
                 idle_timeout: Duration::ZERO,
+                generation: super::AtomicU64::new(0),
             };
             let origin = origin();
             park_idle(&pool, &origin, h1_sender().await);
@@ -1000,6 +1050,7 @@ mod tests {
             let pool = Pool {
                 origins: Mutex::new(HashMap::new()),
                 idle_timeout: Duration::ZERO,
+                generation: super::AtomicU64::new(0),
             };
             for port in [9_u16, 10, 11] {
                 let origin = Origin { port, ..origin() };
@@ -1187,6 +1238,7 @@ mod tests {
             let pool = Pool {
                 origins: Mutex::new(HashMap::new()),
                 idle_timeout: Duration::ZERO,
+                generation: super::AtomicU64::new(0),
             };
             let origin = https_origin();
             let entry = pool.entry(&origin);
@@ -1287,5 +1339,64 @@ mod tests {
             entry.begin_h3_discovery(now).is_some(),
             "an expired answer must be re-queried"
         );
+    }
+
+    #[test]
+    fn on_network_change_evicts_idle_h1_discards_stale_release_and_clears_h3_backoff() {
+        block_on(async {
+            let pool = Pool::new();
+            let origin = origin();
+            let entry = pool.entry(&origin);
+
+            #[cfg(http3)]
+            let h3_entry = {
+                let h3_entry = pool.entry(&https_origin());
+                h3_entry.mark_h3_broken(Instant::now());
+                assert!(h3_entry.h3_broken_until().is_some());
+                h3_entry
+            };
+
+            {
+                // Checkout and obtain an H1 lease at generation 0.
+                let Checkout::Dial { permit, .. } = pool
+                    .checkout(
+                        origin.clone(),
+                        Reuse::Pooled,
+                        #[cfg(http3)]
+                        H3::Blocked,
+                    )
+                    .await
+                else {
+                    panic!("empty pool must dial");
+                };
+                let lease = Pool::insert_h1(permit, h1_sender().await, Via::Direct).await;
+                park_idle(&pool, &origin, h1_sender().await);
+                assert_eq!(entry.h1_idle.lock().unwrap().len(), 1);
+
+                pool.on_network_change(1);
+                assert!(
+                    entry.h1_idle.lock().unwrap().is_empty(),
+                    "idle H1 connections must be evicted on network change"
+                );
+
+                // Releasing the pre-switch lease must discard it rather than re-parking.
+                lease.release();
+            }
+
+            assert!(
+                entry.h1_idle.lock().unwrap().is_empty(),
+                "pre-switch leased H1 must not be parked onto the new generation"
+            );
+
+            #[cfg(http3)]
+            {
+                let _keep = h3_entry;
+                let h3_entry = pool.entry(&https_origin());
+                assert!(
+                    h3_entry.h3_broken_until().is_none(),
+                    "QUIC failure backoff must clear on network change"
+                );
+            }
+        });
     }
 }

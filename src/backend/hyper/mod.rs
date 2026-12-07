@@ -115,6 +115,8 @@ impl HyperBackend {
     /// else TCP through whatever proxy the rules say — and run the
     /// negotiated hyper handshake.
     async fn dial(&self, origin: &Origin) -> Result<Dialed, crate::Error> {
+        self.transport.wait_for_connectivity().await;
+        self.transport.sync_network_change();
         let connection = connect(
             &self.transport,
             Target {
@@ -202,6 +204,8 @@ impl HyperBackend {
         h3_port: u16,
         request: http::Request<http_kit::Body>,
     ) -> Result<(http::Response<http_kit::Body>, Option<H1Lease>), crate::Error> {
+        self.transport.wait_for_connectivity().await;
+        self.transport.sync_network_change();
         let entry = permit.entry();
         // The QUIC side owns everything it needs: if TCP wins, the loser
         // keeps running detached until its deadline.
@@ -340,7 +344,7 @@ async fn quic_dial(
     // The detached loser is bounded by `timeout` end to end.
     let deadline = Instant::now() + timeout;
     let dialer = QuicDialer {
-        endpoint: transport.quic_endpoint(spawn.clone())?,
+        endpoint: transport.quic_endpoint(&spawn)?,
         config: quic::client_config(transport.tls().client_config())?,
         spawn: &spawn,
         host,
@@ -444,6 +448,8 @@ impl HyperBackend {
         origin: &Origin,
         mut request: http::Request<http_kit::Body>,
     ) -> Result<Response, crate::Error> {
+        self.transport.wait_for_connectivity().await;
+        self.transport.sync_network_change();
         let connection = connect(
             &self.transport,
             Target {
@@ -501,6 +507,7 @@ impl Endpoint for HyperBackend {
         let uri = request.uri().clone();
 
         let origin = request_origin(&uri)?;
+        self.transport.sync_network_change();
 
         if dedicated {
             return self.send_dedicated(&origin, request).await;
@@ -1494,7 +1501,7 @@ mod tests {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let dialer = QuicDialer {
                     endpoint: transport
-                        .quic_endpoint(spawn.clone())
+                        .quic_endpoint(&spawn)
                         .expect("client endpoint binds"),
                     config: quic::client_config(transport.tls().client_config())
                         .expect("QUIC client config"),

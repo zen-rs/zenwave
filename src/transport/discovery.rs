@@ -210,6 +210,21 @@ impl H3Knowledge {
         self.broken_until = Some(now + self.backoff);
     }
 
+    /// Clears QUIC failure backoff and stale negative HTTPS-RR answers after a
+    /// network change so HTTP/3 can be tried again on the new path immediately.
+    #[cfg(reactor)]
+    pub const fn reset_for_network_change(&mut self) {
+        self.broken_until = None;
+        if let Some(rr) = self.https_rr
+            && !rr.h3
+        {
+            self.https_rr = None;
+            if matches!(self.discovery, Discovery::Done) {
+                self.discovery = Discovery::NotStarted;
+            }
+        }
+    }
+
     /// How long a racing QUIC dial is given to finish.
     pub const fn connect_timeout(&self) -> Duration {
         self.connect_timeout

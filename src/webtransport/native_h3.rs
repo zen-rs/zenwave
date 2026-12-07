@@ -75,6 +75,7 @@ fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 #[allow(clippy::future_not_send)]
 async fn dial_h3<I, E>(
     h3_client: Client,
+    transport: &Transport,
     io: &I,
     executor: &E,
     host: &str,
@@ -85,6 +86,8 @@ where
     I: Datagram + Timer + Clone + 'static,
     E: LocalExecutor,
 {
+    #[cfg(not(reactor))]
+    let _ = transport;
     let h3_client = RefCell::new(h3_client);
     let mut remaining = interleave_addrs(addrs).into_iter();
     let mut pending = FuturesUnordered::new();
@@ -93,6 +96,8 @@ where
     let start = |peer: SocketAddr| {
         let io = io.clone();
         let h3_client = &h3_client;
+        #[cfg(reactor)]
+        let path_watcher = transport.path_monitor().watcher();
         async move {
             let bind_addr = match peer {
                 SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -103,11 +108,31 @@ where
             })?;
             let (send, connection) = h3_client
                 .borrow_mut()
-                .connect(socket, io, host, peer)
+                .connect(socket, io.clone(), host, peer)
                 .map_err(|err| WebTransportError::ConnectionFailed(err.to_string()))?;
+            #[cfg(reactor)]
+            let migrator = connection.migrator();
             executor
                 .spawn_local(async move {
-                    let _ = connection.run().await;
+                    #[cfg(reactor)]
+                    {
+                        let migrate_loop = async move {
+                            let mut watcher = path_watcher;
+                            loop {
+                                let _ = watcher.changed().await;
+                                if let Ok(fresh) = io.bind_udp(bind_addr).await {
+                                    let _ = migrator.migrate(fresh).await;
+                                }
+                            }
+                        };
+                        let run = connection.run();
+                        pin_mut!(run, migrate_loop);
+                        let _ = select(run, migrate_loop).await;
+                    }
+                    #[cfg(not(reactor))]
+                    {
+                        let _ = connection.run().await;
+                    }
                 })
                 .detach();
             send.ready()
@@ -179,7 +204,7 @@ where
     let (parsed, host, port) = parse_connect_target(uri.as_ref(), transport)?;
     let h3_client = build_h3_client(transport, &config)?;
     let addrs = resolve_addrs(resolver, &host, port).await?;
-    let send = dial_h3(h3_client, &io, executor, &host, port, addrs).await?;
+    let send = dial_h3(h3_client, transport, &io, executor, &host, port, addrs).await?;
 
     let request = build_connect_request(parsed, &config.protocols);
     let (response, inner) = send

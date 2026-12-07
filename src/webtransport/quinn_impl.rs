@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use crate::transport::Spawn;
 use async_lock::Mutex;
 use bytes::{Buf as _, Bytes, BytesMut};
 use futures_channel::{mpsc, oneshot};
@@ -253,8 +254,9 @@ async fn dial_quic(
             "DNS returned no addresses for {host}:{port}"
         )));
     }
+    let spawn_thread: Spawn = Arc::new(spawn_thread);
     let endpoint = transport
-        .quic_endpoint(Arc::new(spawn_thread))
+        .quic_endpoint(&spawn_thread)
         .map_err(|e| WebTransportError::Transport(Box::new(e)))?;
 
     let mut remaining = interleave_addrs(addrs).into_iter();

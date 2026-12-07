@@ -7,7 +7,10 @@
 //! [`hyper_util::client::proxy::matcher`] so zenwave behaves exactly like the
 //! rest of the hyper ecosystem.
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, RwLock},
+};
 
 use base64::Engine as _;
 use http::Uri;
@@ -44,7 +47,7 @@ pub struct Proxy {
 }
 
 struct Inner {
-    matcher: Matcher,
+    matcher: RwLock<Arc<Matcher>>,
     source: Source,
 }
 
@@ -91,14 +94,38 @@ impl Proxy {
 
     fn new(matcher: Matcher, source: Source) -> Self {
         Self {
-            inner: Arc::new(Inner { matcher, source }),
+            inner: Arc::new(Inner {
+                matcher: RwLock::new(Arc::new(matcher)),
+                source,
+            }),
         }
+    }
+
+    /// Re-reads the operating system's proxy configuration when this rule set
+    /// came from [`Proxy::system`]; explicit rules are left untouched.
+    #[cfg(reactor)]
+    pub(crate) fn refresh_system(&self) {
+        if self.inner.source != Source::System {
+            return;
+        }
+        let fresh = Arc::new(Matcher::from_system());
+        let mut guard = self
+            .inner
+            .matcher
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = fresh;
     }
 
     /// The proxy to use for `destination`, if any rule matches.
     #[must_use]
     pub fn intercept(&self, destination: &Uri) -> Option<Intercept> {
-        self.inner.matcher.intercept(destination)
+        let matcher = self
+            .inner
+            .matcher
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matcher.intercept(destination)
     }
 
     /// Where the rules came from.
@@ -110,9 +137,14 @@ impl Proxy {
 
 impl fmt::Debug for Proxy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let matcher = self
+            .inner
+            .matcher
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f.debug_struct("Proxy")
             .field("source", &self.inner.source)
-            .field("rules", &self.inner.matcher)
+            .field("rules", &*matcher)
             .finish()
     }
 }

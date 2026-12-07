@@ -181,10 +181,9 @@ where
     }
 }
 
-/// A client QUIC endpoint: one dual-stack UDP socket driven by the async-io
-/// runtime. `Transport` keeps it in a `OnceCell` so every h3 connection
-/// through the transport shares it.
-pub fn endpoint(spawn: Spawn) -> Result<quinn::Endpoint, Error> {
+/// Binds a dual-stack IPv6 UDP socket (`IPV6_V6ONLY = false`) on an ephemeral
+/// port so one socket reaches both IPv4 and IPv6 peers across platforms.
+fn bind_udp_socket() -> Result<std::net::UdpSocket, Error> {
     // `IPV6_V6ONLY` defaults differ per platform — on Windows and the BSDs a
     // v6 wildcard socket would not reach IPv4 remotes — so it is set
     // explicitly and one socket serves both address families.
@@ -198,13 +197,29 @@ pub fn endpoint(spawn: Spawn) -> Result<quinn::Endpoint, Error> {
     socket
         .bind(&SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).into())
         .map_err(Error::Io)?;
+    Ok(socket.into())
+}
+
+/// A client QUIC endpoint: one dual-stack UDP socket driven by the async-io
+/// runtime. `Transport` keeps it in a `OnceCell` so every h3 connection
+/// through the transport shares it.
+pub fn endpoint(spawn: Spawn) -> Result<quinn::Endpoint, Error> {
+    let socket = bind_udp_socket()?;
     quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         None,
-        socket.into(),
+        socket,
         Arc::new(AsyncIoRuntime { spawn }),
     )
     .map_err(Error::Io)
+}
+
+/// Rebinds `endpoint` onto a freshly bound dual-stack UDP socket, triggering
+/// active QUIC path migration for all HTTP/3 and WebTransport connections
+/// sharing the endpoint.
+pub fn rebind(endpoint: &quinn::Endpoint) -> Result<(), Error> {
+    let socket = bind_udp_socket()?;
+    endpoint.rebind(socket).map_err(Error::Io)
 }
 
 /// How long a QUIC connection may sit without packets before the endpoint
@@ -308,7 +323,7 @@ mod tests {
         let transport = server.transport();
         let spawn = thread_spawn();
         let endpoint = transport
-            .quic_endpoint(spawn.clone())
+            .quic_endpoint(&spawn)
             .expect("client endpoint binds");
         let config = client_config_with_timeouts(transport.tls().client_config(), IDLE, keep_alive)
             .expect("QUIC client config");
@@ -367,6 +382,46 @@ mod tests {
                     .contains("timeout"),
                 "the failure must be the QUIC idle timeout, got: {error}"
             );
+        });
+    }
+
+    /// `Transport::notify_network_change()` rebinds the shared `quinn::Endpoint`
+    /// onto a new local UDP port so an active HTTP/3 connection migrates and
+    /// keeps serving requests seamlessly.
+    #[test]
+    fn notify_network_change_rebinds_quic_endpoint_and_preserves_h3() {
+        let server = H3Server::start(&TestCa::new());
+        block_on_test(async {
+            let (transport, mut connection) = connect(&server, Some(KEEP_ALIVE)).await;
+            let spawn = thread_spawn();
+            let before = transport
+                .quic_endpoint(&spawn)
+                .expect("endpoint exists")
+                .local_addr()
+                .expect("local addr before rebind");
+
+            let r1 = connection
+                .request(request(server.uri("/hello")))
+                .await
+                .expect("pre-migration request succeeds");
+            assert_eq!(r1.status(), http::StatusCode::OK);
+
+            transport.notify_network_change();
+            let after = transport
+                .quic_endpoint(&spawn)
+                .expect("endpoint exists")
+                .local_addr()
+                .expect("local addr after rebind");
+            assert_ne!(
+                before, after,
+                "rebind must allocate a fresh local UDP socket"
+            );
+
+            let r2 = connection
+                .request(request(server.uri("/hello")))
+                .await
+                .expect("post-migration request survives endpoint rebind");
+            assert_eq!(r2.status(), http::StatusCode::OK);
         });
     }
 }
