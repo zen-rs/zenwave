@@ -28,6 +28,8 @@ pub use lookup::Config;
 pub(super) use lookup::HickoryResolver;
 #[cfg(https_lookup)]
 pub(super) use lookup::https_record;
+#[cfg(all(https_lookup, reactor, not(target_os = "android")))]
+pub(super) use lookup::refresh;
 #[cfg(all(test, http3, not(target_os = "android")))]
 pub use lookup::test_support;
 

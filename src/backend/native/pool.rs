@@ -91,6 +91,8 @@ pub enum Grant {
         send: H1Send,
         via: Via,
         reused: bool,
+        #[cfg(reactor)]
+        network_generation: u64,
     },
     /// The origin's shared HTTP/2 connection.
     #[cfg(native_h2)]
@@ -120,6 +122,8 @@ pub enum Command {
         origin: Origin,
         send: H1Send,
         via: Via,
+        #[cfg(reactor)]
+        network_generation: u64,
     },
     /// A leased HTTP/1.1 connection that cannot serve again: its request
     /// failed or its body was dropped unread.
@@ -241,14 +245,23 @@ const fn phase_rank(phase: ConnectPhase) -> u8 {
     }
 }
 
+/// Socket type carried by [`Entry`] and [`Event`] (`I::UdpSocket` with
+/// `native_h3`, unit otherwise).
+#[cfg(native_h3)]
+pub type PoolSocket<I> = <I as http_kit_io::Datagram>::UdpSocket;
+#[cfg(not(native_h3))]
+pub type PoolSocket<I> = std::marker::PhantomData<I>;
+
 /// Something a pool task finished.
-pub enum Event {
+pub enum Event<S> {
     /// A TCP/TLS dial for `origin` ended.
     TcpDialed {
         origin: Origin,
         protocols: Protocols,
         /// The phase tracker identifying this dial in `Entry::dials`.
         phase: Rc<Cell<ConnectPhase>>,
+        #[cfg(reactor)]
+        network_generation: u64,
         result: Result<Dialed, Error>,
     },
     /// An HTTP/2 connection driver for `origin` ended.
@@ -261,7 +274,10 @@ pub enum Event {
     /// A request's connect timeout passed while it waited at `origin`.
     CheckoutExpired { origin: Origin, waiter: WaiterId },
     #[cfg(native_h3)]
-    H3(h3::H3Event),
+    H3(h3::H3Event<S>),
+    #[cfg(not(native_h3))]
+    #[allow(dead_code)]
+    _Socket(std::convert::Infallible, std::marker::PhantomData<S>),
 }
 
 /// Names a waiter among its origin's, so its expiry finds it again.
@@ -372,8 +388,20 @@ impl Waiter {
     }
 
     /// Hands an HTTP/1.1 connection over, or back when the request is gone.
-    fn grant_h1(self, send: H1Send, via: Via, reused: bool) -> Option<(H1Send, Via)> {
-        match self.grant(Grant::H1 { send, via, reused })? {
+    fn grant_h1(
+        self,
+        send: H1Send,
+        via: Via,
+        reused: bool,
+        #[cfg(reactor)] network_generation: u64,
+    ) -> Option<(H1Send, Via)> {
+        match self.grant(Grant::H1 {
+            send,
+            via,
+            reused,
+            #[cfg(reactor)]
+            network_generation,
+        })? {
             Grant::H1 { send, via, .. } => Some((send, via)),
             #[cfg(native_h2)]
             Grant::H2 { .. } => unreachable!("an HTTP/1.1 grant comes back as one"),
@@ -435,7 +463,7 @@ impl Idle {
 }
 
 /// One origin's connections.
-pub struct Entry {
+pub struct Entry<S> {
     idle: Vec<Idle>,
     /// HTTP/1.1 connections leased to requests.
     leased: usize,
@@ -449,10 +477,12 @@ pub struct Entry {
     #[cfg(native_h2)]
     h2_generation: u64,
     #[cfg(native_h3)]
-    pub h3: H3Slot,
+    pub h3: H3Slot<S>,
+    #[cfg(not(native_h3))]
+    _socket: std::marker::PhantomData<S>,
 }
 
-impl Entry {
+impl<S> Entry<S> {
     #[allow(clippy::missing_const_for_fn)] // `Scheme` equality under `native_h2` is not `const`
     fn new(
         #[cfg_attr(not(any(native_h2, native_h3)), expect(unused_variables))] origin: &Origin,
@@ -470,6 +500,8 @@ impl Entry {
             h2_generation: 0,
             #[cfg(native_h3)]
             h3: H3Slot::new(origin.port),
+            #[cfg(not(native_h3))]
+            _socket: std::marker::PhantomData,
         }
     }
 
@@ -543,7 +575,7 @@ impl Entry {
     }
 
     /// Leases parked HTTP/1.1 connections to the first waiters that accept one.
-    fn grant_idle_h1(&mut self, now: Instant) {
+    fn grant_idle_h1(&mut self, now: Instant, #[cfg(reactor)] network_generation: u64) {
         let known_h1 = self.is_known_h1();
         let mut next = 0;
         while next < self.waiters.len()
@@ -555,7 +587,13 @@ impl Entry {
                 continue;
             }
             let waiter = self.waiters.remove(next).expect("the index is in range");
-            match waiter.grant_h1(idle.send, idle.via, true) {
+            match waiter.grant_h1(
+                idle.send,
+                idle.via,
+                true,
+                #[cfg(reactor)]
+                network_generation,
+            ) {
                 None => self.leased += 1,
                 Some((send, via)) => self.idle.push(Idle {
                     send,
@@ -595,18 +633,24 @@ impl Entry {
 }
 
 /// The pool's state: everything its task owns.
-pub struct Pool<I, R> {
+pub struct Pool<I: NativeIo, R> {
     pub io: I,
     /// The resolver every dial task shares, on the pool's thread.
     pub resolver: Rc<R>,
     pub transport: WeakTransport,
     tls: Option<TlsConnectors>,
-    pub origins: HashMap<Origin, Entry>,
+    pub origins: HashMap<Origin, Entry<PoolSocket<I>>>,
     /// The id the next waiter takes.
     next_waiter: u64,
-    pub tasks: FuturesUnordered<LocalBoxFuture<'static, Option<Event>>>,
+    pub tasks: FuturesUnordered<LocalBoxFuture<'static, Option<Event<PoolSocket<I>>>>>,
     #[cfg(native_h3)]
     pub h3: h3::H3Client,
+    /// Current network generation observed from the transport's path monitor.
+    #[cfg(reactor)]
+    network_generation: u64,
+    /// Current reachability status observed from the transport's path monitor.
+    #[cfg(reactor)]
+    path_status: crate::transport::PathStatus,
 }
 
 /// Runs a pool over `io` until every [`PoolHandle`] is dropped. Connections
@@ -617,6 +661,18 @@ pub async fn run<I: NativeIo, R: NativeResolve>(
     transport: WeakTransport,
     receiver: PoolReceiver,
 ) {
+    #[cfg(reactor)]
+    let (initial_generation, initial_status, mut path_watcher) = transport.upgrade().map_or_else(
+        || (0, crate::transport::PathStatus::Satisfied, None),
+        |transport| {
+            let snapshot = transport.path_monitor().snapshot();
+            (
+                snapshot.generation,
+                snapshot.status,
+                Some(transport.path_monitor().watcher()),
+            )
+        },
+    );
     let mut pool = Pool {
         io,
         resolver: Rc::new(resolver),
@@ -627,9 +683,37 @@ pub async fn run<I: NativeIo, R: NativeResolve>(
         tasks: FuturesUnordered::new(),
         #[cfg(native_h3)]
         h3: h3::H3Client::default(),
+        #[cfg(reactor)]
+        network_generation: initial_generation,
+        #[cfg(reactor)]
+        path_status: initial_status,
     };
     let mut commands = receiver.0;
     loop {
+        #[cfg(reactor)]
+        {
+            let path_change = async {
+                match &mut path_watcher {
+                    Some(watcher) => watcher.changed().await,
+                    None => std::future::pending().await,
+                }
+            }
+            .fuse();
+            pin_mut!(path_change);
+            futures_util::select_biased! {
+                snapshot = path_change => pool.on_network_change(snapshot),
+                event = pool.tasks.select_next_some() => {
+                    if let Some(event) = event {
+                        pool.event(event);
+                    }
+                }
+                command = commands.next() => match command {
+                    Some(command) => pool.command(command),
+                    None => break,
+                },
+            }
+        }
+        #[cfg(not(reactor))]
         futures_util::select_biased! {
             event = pool.tasks.select_next_some() => {
                 if let Some(event) = event {
@@ -645,6 +729,77 @@ pub async fn run<I: NativeIo, R: NativeResolve>(
 }
 
 impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
+    /// Whether new dials should pause until the network path becomes
+    /// [`PathStatus::Satisfied`](crate::transport::PathStatus::Satisfied).
+    #[cfg(reactor)]
+    pub(super) fn waiting_for_connectivity(&self) -> bool {
+        self.path_status == crate::transport::PathStatus::Unsatisfied
+            && self
+                .transport
+                .upgrade()
+                .is_some_and(|transport| transport.waits_for_connectivity())
+    }
+
+    /// Reacts to a network path change directly inside the pool actor's loop
+    /// without cross-thread locks: evicts stale H1/H2 connections, resets H3
+    /// discovery backoff, triggers active H3 socket migration, and resumes
+    /// waiters paused for connectivity once the path is satisfied.
+    #[cfg(reactor)]
+    fn on_network_change(&mut self, snapshot: crate::transport::PathSnapshot) {
+        if let Some(transport) = self.transport.upgrade() {
+            transport.sync_network_change();
+        }
+        let was_waiting = self.waiting_for_connectivity();
+        self.path_status = snapshot.status;
+
+        if snapshot.generation > self.network_generation {
+            self.network_generation = snapshot.generation;
+            #[cfg(native_h3)]
+            let mut migrations = Vec::new();
+            for (origin, entry) in &mut self.origins {
+                #[cfg(not(native_h3))]
+                let _ = origin;
+                entry.idle.clear();
+                #[cfg(native_h2)]
+                {
+                    entry.h2 = None;
+                }
+                #[cfg(native_h3)]
+                if let Some((migrator, peer, generation)) = entry.h3.prepare_network_change() {
+                    migrations.push((origin.clone(), migrator, peer, generation));
+                }
+            }
+            #[cfg(native_h3)]
+            for (origin, migrator, peer, generation) in migrations {
+                self.h3_migrate(origin, migrator, peer, generation);
+            }
+        }
+
+        if was_waiting && !self.waiting_for_connectivity() {
+            let queued: Vec<Origin> = self
+                .origins
+                .iter()
+                .filter(|(_, entry)| !entry.waiters.is_empty())
+                .map(|(origin, _)| origin.clone())
+                .collect();
+            for origin in queued {
+                #[cfg(native_h3)]
+                {
+                    let h3_waiter_deadline = self
+                        .origins
+                        .get(&origin)
+                        .and_then(|entry| entry.waiters.iter().find(|w| w.h3).map(|w| w.deadline));
+                    if let Some(deadline) = h3_waiter_deadline
+                        && let Some(send) = self.h3_checkout(&origin, deadline)
+                    {
+                        self.h3_won(&origin, &send);
+                    }
+                }
+                self.serve_waiters(&origin);
+            }
+        }
+    }
+
     fn command(&mut self, command: Command) {
         match command {
             Command::Checkout {
@@ -653,8 +808,21 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
                 deadline,
                 reply,
             } => self.checkout(&origin, want, deadline, reply),
-            Command::Release { origin, send, via } => {
+            Command::Release {
+                origin,
+                send,
+                via,
+                #[cfg(reactor)]
+                network_generation,
+            } => {
                 self.entry(&origin).leased -= 1;
+                #[cfg(reactor)]
+                if network_generation != self.network_generation {
+                    // Discard connections opened before a network transition.
+                    drop(send);
+                    self.serve_waiters(&origin);
+                    return;
+                }
                 self.offer(&origin, send, via, true);
             }
             Command::Discard { origin } => {
@@ -698,14 +866,23 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
         );
     }
 
-    fn event(&mut self, event: Event) {
+    fn event(&mut self, event: Event<PoolSocket<I>>) {
         match event {
             Event::TcpDialed {
                 origin,
                 protocols,
                 phase,
+                #[cfg(reactor)]
+                network_generation,
                 result,
-            } => self.tcp_dialed(&origin, protocols, &phase, result),
+            } => self.tcp_dialed(
+                &origin,
+                protocols,
+                &phase,
+                #[cfg(reactor)]
+                network_generation,
+                result,
+            ),
             #[cfg(native_h2)]
             Event::H2Ended {
                 origin,
@@ -715,12 +892,14 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
             Event::CheckoutExpired { origin, waiter } => self.checkout_expired(&origin, waiter),
             #[cfg(native_h3)]
             Event::H3(event) => self.h3_event(event),
+            #[cfg(not(native_h3))]
+            Event::_Socket(never, _) => match never {},
         }
     }
 
     /// The entry for `origin`, created on first contact. A new origin sweeps
     /// the table of entries that hold nothing.
-    pub fn entry(&mut self, origin: &Origin) -> &mut Entry {
+    pub fn entry(&mut self, origin: &Origin) -> &mut Entry<PoolSocket<I>> {
         if !self.origins.contains_key(origin) {
             let now = Instant::now();
             self.origins.retain(|_, entry| !entry.vacant(now));
@@ -870,6 +1049,10 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
     /// `Http2OrHttp1` dial when the origin may speak HTTP/2, and parallel
     /// `Http1` dials up to [`MAX_H1_PER_ORIGIN`] when HTTP/1.1 is owed.
     fn serve_waiters(&mut self, origin: &Origin) {
+        #[cfg(reactor)]
+        let network_generation = self.network_generation;
+        #[cfg(reactor)]
+        let hold_dials = self.waiting_for_connectivity();
         let Some(entry) = self.origins.get_mut(origin) else {
             return;
         };
@@ -878,7 +1061,15 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
         entry.waiters.retain(|waiter| !waiter.gone());
         #[cfg(native_h2)]
         entry.grant_pooled_h2(now);
-        entry.grant_idle_h1(now);
+        entry.grant_idle_h1(
+            now,
+            #[cfg(reactor)]
+            network_generation,
+        );
+        #[cfg(reactor)]
+        if hold_dials {
+            return;
+        }
 
         let known_h1 = entry.is_known_h1();
         #[cfg(native_h2)]
@@ -950,6 +1141,8 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
     fn start_dial(&mut self, origin: Origin, protocols: Protocols, initial_bound: Option<Instant>) {
         let phase = Rc::new(Cell::new(ConnectPhase::Resolve));
         let bound = Rc::new(DialBound::new(initial_bound));
+        #[cfg(reactor)]
+        let network_generation = self.network_generation;
         self.entry(&origin).dials.push(InFlightDial {
             protocols,
             phase: Rc::clone(&phase),
@@ -962,6 +1155,8 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
                         origin,
                         protocols,
                         phase,
+                        #[cfg(reactor)]
+                        network_generation,
                         result: Err(gone()),
                     })
                 }
@@ -980,6 +1175,8 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
                                 origin,
                                 protocols,
                                 phase,
+                                #[cfg(reactor)]
+                                network_generation,
                                 result: Err(error),
                             })
                         }
@@ -1010,6 +1207,8 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
                     origin,
                     protocols,
                     phase,
+                    #[cfg(reactor)]
+                    network_generation,
                     result,
                 })
             }
@@ -1022,12 +1221,23 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
         origin: &Origin,
         protocols: Protocols,
         phase: &Rc<Cell<ConnectPhase>>,
+        #[cfg(reactor)] network_generation: u64,
         result: Result<Dialed, Error>,
     ) {
+        #[cfg(reactor)]
+        let stale_generation = network_generation != self.network_generation;
         let entry = self.entry(origin);
         entry
             .dials
             .retain(|running| !Rc::ptr_eq(&running.phase, phase));
+        #[cfg(reactor)]
+        if stale_generation {
+            // Drop any connection opened on a superseded network interface and
+            // let waiting requests redial on the new network path.
+            drop(result);
+            self.serve_waiters(origin);
+            return;
+        }
         match result {
             Ok(Dialed {
                 conn: DialedConn::H1 { send, via, driver },
@@ -1128,6 +1338,8 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
     /// or it parks. A closed one only frees its slot.
     fn offer(&mut self, origin: &Origin, send: H1Send, via: Via, reused: bool) {
         let now = Instant::now();
+        #[cfg(reactor)]
+        let network_generation = self.network_generation;
         let entry = self.entry(origin);
         let known_h1 = entry.is_known_h1();
         let mut free = (!send.is_closed()).then_some((send, via));
@@ -1148,7 +1360,13 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
                 break;
             };
             let waiter = entry.waiters.remove(at).expect("the position is in range");
-            match waiter.grant_h1(send, via, reused) {
+            match waiter.grant_h1(
+                send,
+                via,
+                reused,
+                #[cfg(reactor)]
+                network_generation,
+            ) {
                 None => entry.leased += 1,
                 Some(back) => free = Some(back),
             }

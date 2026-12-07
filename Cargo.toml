@@ -120,6 +120,7 @@ std = [
     "dep:async-io",
     "dep:hyper-util",
     "dep:libc",
+    "dep:zenpath",
     "embedded-io-async?/std",
     "async-channel?/std",
     "bytes?/std",
@@ -440,6 +441,8 @@ h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 # Nonblocking socket work in `transport::dns::runtime` and `transport::quic`.
 socket2 = { version = "0.6.5", optional = true }
+# Cross-platform network path monitoring (Apple Network.framework, Android ConnectivityManager, manual fallback).
+zenpath = { git = "https://github.com/zen-rs/zenpath", branch = "main", default-features = false, optional = true }
 
 # The OneCRL baseline applies where `rustls` chains are checked by webpki:
 # every native target (WASI included, over its compiled-in roots) but Apple and

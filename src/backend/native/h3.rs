@@ -26,7 +26,7 @@ use futures_util::{
     future::{Either, LocalBoxFuture, select},
     pin_mut,
 };
-use http_kit_h3::{Client, ClientConfig, Presented, Rejection, SendRequest, Verifier};
+use http_kit_h3::{Client, ClientConfig, Migrator, Presented, Rejection, SendRequest, Verifier};
 use http_kit_io::{Datagram, Resolve, Timer};
 use rustls::{
     CertificateError,
@@ -62,24 +62,33 @@ const H3_STREAM_RECEIVE_WINDOW: u64 = 16 * 1024 * 1024;
 /// auto-tuned `MAX_DATA` updates to its 24 MiB default ceiling.
 const H3_CONNECTION_RECEIVE_WINDOW: u64 = 64 * 1024 * 1024;
 
-/// A QUIC connection whose handshake completed, and the future that drives
-/// it from here on.
-type Established = (
+/// A QUIC connection whose handshake completed, its active path migrator, its
+/// remote peer address, and the future that drives it from here on.
+type Established<S> = (
     SendRequest,
+    Migrator<S>,
+    SocketAddr,
     LocalBoxFuture<'static, Result<(), http_kit_h3::Error>>,
 );
 
 /// What an HTTP/3 task finished.
-pub enum H3Event {
+pub enum H3Event<S> {
     /// Dial `generation` ended: a connection whose handshake completed, or
     /// why none did.
     Connected {
         origin: Origin,
         generation: u64,
-        result: Result<Established, Error>,
+        result: Result<Established<S>, Error>,
     },
     /// Connection `generation`'s driver returned.
     Ended {
+        origin: Origin,
+        generation: u64,
+        result: Result<(), http_kit_h3::Error>,
+    },
+    /// Active QUIC path migration for connection `generation` completed.
+    #[cfg(reactor)]
+    Migrated {
         origin: Origin,
         generation: u64,
         result: Result<(), http_kit_h3::Error>,
@@ -97,22 +106,26 @@ pub enum H3Event {
 pub struct H3Client(Rc<RefCell<Option<Client>>>);
 
 /// One origin's HTTP/3 state.
-pub struct H3Slot {
-    knowledge: H3Knowledge,
-    conn: Option<Pooled>,
+pub struct H3Slot<S> {
+    pub(super) knowledge: H3Knowledge,
+    conn: Option<Pooled<S>>,
     dialing: bool,
     /// Numbers dials, so a late event about a replaced connection is
     /// recognised as such.
     generation: u64,
 }
 
-struct Pooled {
+struct Pooled<S> {
     send: SendRequest,
+    #[cfg_attr(not(reactor), expect(dead_code))]
+    migrator: Migrator<S>,
+    #[cfg_attr(not(reactor), expect(dead_code))]
+    peer: SocketAddr,
     generation: u64,
     since: Instant,
 }
 
-impl H3Slot {
+impl<S> H3Slot<S> {
     pub const fn new(port: u16) -> Self {
         Self {
             knowledge: H3Knowledge::new(port),
@@ -156,6 +169,17 @@ impl H3Slot {
     const fn is_current(&self, generation: u64) -> bool {
         self.generation == generation
     }
+
+    /// Resets discovery backoff and returns `(migrator, peer, generation)` if a
+    /// live HTTP/3 connection is open and should migrate onto a fresh socket.
+    #[cfg(reactor)]
+    pub(super) fn prepare_network_change(&mut self) -> Option<(Migrator<S>, SocketAddr, u64)> {
+        self.knowledge.reset_for_network_change();
+        self.evict();
+        self.conn
+            .as_ref()
+            .map(|conn| (conn.migrator.clone(), conn.peer, conn.generation))
+    }
 }
 
 impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
@@ -176,6 +200,11 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
         if let Some(send) = slot.lease(now) {
             return Some(send);
         }
+        #[cfg(reactor)]
+        if self.waiting_for_connectivity() {
+            return None;
+        }
+        let slot = &mut self.entry(origin).h3;
         let discover = slot.knowledge.begin_discovery(now);
         let dial = slot.knowledge.candidate(now).filter(|_| !slot.dialing);
         // The race's own deadline, or the latest bound among the requests
@@ -230,7 +259,7 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
             .insert_alt_svc(&host, value, Instant::now());
     }
 
-    pub(super) fn h3_event(&mut self, event: H3Event) {
+    pub(super) fn h3_event(&mut self, event: H3Event<I::UdpSocket>) {
         let now = Instant::now();
         match event {
             H3Event::Connected {
@@ -242,9 +271,11 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
                 debug_assert!(slot.is_current(generation), "one QUIC dial at a time");
                 slot.dialing = false;
                 match result {
-                    Ok((send, driver)) => {
+                    Ok((send, migrator, peer, driver)) => {
                         slot.conn = Some(Pooled {
                             send: send.clone(),
+                            migrator,
+                            peer,
                             generation,
                             since: now,
                         });
@@ -286,18 +317,77 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
                     slot.conn = None;
                 }
             }
+            #[cfg(reactor)]
+            H3Event::Migrated {
+                origin,
+                generation,
+                result,
+            } => match result {
+                Ok(()) => {
+                    debug!(host = %origin.host, "migrated native HTTP/3 connection onto fresh UDP socket");
+                }
+                Err(error) => {
+                    debug!(
+                        host = %origin.host,
+                        %error,
+                        "native HTTP/3 path migration failed; evicting connection to redial"
+                    );
+                    let slot = &mut self.entry(&origin).h3;
+                    if slot
+                        .conn
+                        .as_ref()
+                        .is_some_and(|conn| conn.generation == generation)
+                    {
+                        slot.conn = None;
+                    }
+                }
+            },
             H3Event::Discovered { origin, rr } => {
                 self.entry(&origin).h3.knowledge.end_discovery(Some(rr));
             }
         }
     }
+
+    /// Spawns a local task to migrate `origin`'s active HTTP/3 connection onto
+    /// a freshly bound UDP socket after a network transition.
+    #[cfg(reactor)]
+    pub(super) fn h3_migrate(
+        &self,
+        origin: Origin,
+        migrator: Migrator<I::UdpSocket>,
+        peer: SocketAddr,
+        generation: u64,
+    ) {
+        let io = self.io.clone();
+        self.tasks.push(
+            async move {
+                let local = SocketAddr::new(
+                    match peer.ip() {
+                        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    },
+                    0,
+                );
+                let result = match io.bind_udp(local).await {
+                    Ok(socket) => migrator.migrate(socket).await,
+                    Err(error) => Err(error.into()),
+                };
+                Some(Event::H3(H3Event::Migrated {
+                    origin,
+                    generation,
+                    result,
+                }))
+            }
+            .boxed_local(),
+        );
+    }
 }
 
 /// The HTTPS record lookup for `origin`, as a pool task.
-fn discover_task<R: ResolveHttps + 'static>(
+fn discover_task<S: 'static, R: ResolveHttps + 'static>(
     resolver: Rc<R>,
     origin: Origin,
-) -> LocalBoxFuture<'static, Option<Event>> {
+) -> LocalBoxFuture<'static, Option<Event<S>>> {
     async move {
         let lookup = resolver.https_record(&origin.host, origin.port).await;
         let rr = HttpsRr::from_lookup(lookup, &origin.host, origin.port, Instant::now());
@@ -320,7 +410,7 @@ async fn connect<I: Datagram + Timer + Clone + 'static, R: Resolve>(
     host: &str,
     port: u16,
     deadline: Instant,
-) -> Result<Established, Error> {
+) -> Result<Established<I::UdpSocket>, Error> {
     let dialer = QuicDialer {
         io,
         transport,
@@ -347,9 +437,9 @@ struct QuicDialer<'a, I> {
 }
 
 impl<I: Datagram + Timer + Clone + 'static> Dialer for QuicDialer<'_, I> {
-    type Stream = Established;
+    type Stream = Established<I::UdpSocket>;
 
-    async fn dial(&self, addr: SocketAddr) -> std::io::Result<Established> {
+    async fn dial(&self, addr: SocketAddr) -> std::io::Result<Established<I::UdpSocket>> {
         attempt(
             self.io,
             self.transport,
@@ -384,7 +474,7 @@ async fn attempt<I: Datagram + Timer + Clone + 'static>(
     host: &str,
     peer: SocketAddr,
     deadline: Instant,
-) -> Result<Established, Error> {
+) -> Result<Established<I::UdpSocket>, Error> {
     let local = SocketAddr::new(
         match peer.ip() {
             IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -411,6 +501,7 @@ async fn attempt<I: Datagram + Timer + Clone + 'static>(
             .connect(socket, io.clone(), host, peer)
             .map_err(fail)?
     };
+    let migrator = connection.migrator();
     let mut run = connection.run().boxed_local();
     let handshake = {
         let ready = send.ready();
@@ -426,7 +517,7 @@ async fn attempt<I: Datagram + Timer + Clone + 'static>(
             })),
         }
     };
-    handshake.map(|()| (send, run))
+    handshake.map(|()| (send, migrator, peer, run))
 }
 
 /// The client configuration: what the server presented goes to the
@@ -1180,5 +1271,87 @@ mod tests {
             &runtime,
             stapled_status_reaches_the_verifier(http_kit_io::tokio::Tokio),
         );
+    }
+
+    #[cfg(all(reactor, feature = "native-compio"))]
+    #[test]
+    fn native_h3_active_migration_survives_network_change() {
+        let runtime = compio::runtime::Runtime::new().expect("compio runtime");
+        runtime.block_on(async {
+            let io = http_kit_io::compio::Compio::default();
+            let issued = issue("zenwave native h3 migration test CA");
+            let identity = http_kit_h3::Identity::from_pem(issued.leaf_pem, issued.leaf_key_pem);
+            let server_socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP binds");
+            let peer = server_socket.local_addr().expect("local addr");
+            let server = http_kit_h3::Server::new(
+                io.udp_socket(server_socket).expect("adopt UDP socket"),
+                io.clone(),
+                &http_kit_h3::ServerConfig::new(identity, MAX_FIELD_SECTION_SIZE),
+            )
+            .expect("h3 server");
+            let service = |_req: http_kit::Request| async {
+                http_kit::Response::new(http_kit::Body::from_bytes(
+                    "你好こんにちは안녕하세요".as_bytes().to_vec(),
+                ))
+            };
+            let serve = server.serve(&service);
+
+            let monitor = crate::PathMonitor::manual();
+            let transport = Transport::builder()
+                .proxy(Proxy::none())
+                .extra_root_certificate_der(issued.ca_der)
+                .path_monitor(monitor)
+                .build()
+                .expect("transport builds");
+
+            let client_task = async {
+                let h3_client = H3Client::default();
+                let deadline = Instant::now() + std::time::Duration::from_secs(10);
+                let (send, migrator, peer_addr, driver) =
+                    attempt(&io, &transport, &h3_client, "localhost", peer, deadline)
+                        .await
+                        .expect("native h3 connects");
+                assert_eq!(peer_addr, peer);
+
+                let drive_and_use = async {
+                    let req = || {
+                        let mut r = http_kit::Request::new(http_kit::Body::empty());
+                        *r.uri_mut() = format!("https://localhost:{}/hello", peer.port())
+                            .parse()
+                            .unwrap();
+                        r
+                    };
+                    let r1 = send.send(req()).await.expect("pre-migration request");
+                    assert_eq!(r1.status(), http::StatusCode::OK);
+                    let b1 = r1.into_body().into_bytes().await.expect("read body 1");
+                    assert_eq!(b1.as_ref(), "你好こんにちは안녕하세요".as_bytes());
+
+                    // Bind fresh UDP socket and migrate the active connection.
+                    let fresh = io
+                        .bind_udp("0.0.0.0:0".parse().unwrap())
+                        .await
+                        .expect("fresh udp");
+                    migrator
+                        .migrate(fresh)
+                        .await
+                        .expect("active QUIC migration succeeds");
+
+                    let r2 = send.send(req()).await.expect("post-migration request");
+                    assert_eq!(r2.status(), http::StatusCode::OK);
+                    let b2 = r2.into_body().into_bytes().await.expect("read body 2");
+                    assert_eq!(b2.as_ref(), "你好こんにちは안녕하세요".as_bytes());
+                    drop(send);
+                };
+
+                let (drv, ()) = futures_util::future::join(driver, drive_and_use).await;
+                let _ = drv;
+            };
+
+            pin_mut!(serve, client_task);
+            match select(client_task, serve).await {
+                Either::Left(((), _)) => {}
+                Either::Right((res, _)) => panic!("server ended before client: {res:?}"),
+            }
+        });
     }
 }

@@ -8,7 +8,7 @@
 use std::{future::Future, net::IpAddr, time::Duration};
 
 #[cfg(not(target_os = "android"))]
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 #[cfg(not(target_os = "android"))]
 use hickory_proto::rr::RecordType;
@@ -147,17 +147,56 @@ pub(in crate::transport) async fn https_record(
     }
     #[cfg(not(target_os = "android"))]
     {
-        let resolver = match &inner.dns {
-            Config::System(system) => inner
+        let resolver = {
+            let mut slot = inner
                 .resolver
-                .get_or_try_init(|| build_resolver(&system.config, &system.options, spawn))?,
-            // The resolver only feeds h3 discovery; the caller (#69) decides
-            // what a missing configuration means for the origin.
-            Config::Unavailable(reason) => {
-                return Err(ResolveError::Lookup(Cause::Detail(reason.clone())));
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(resolver) = slot.as_ref() {
+                Arc::clone(resolver)
+            } else {
+                let dns = inner
+                    .dns
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let built = match &*dns {
+                    Config::System(system) => {
+                        Arc::new(build_resolver(&system.config, &system.options, spawn)?)
+                    }
+                    // The resolver only feeds h3 discovery; the caller (#69) decides
+                    // what a missing configuration means for the origin.
+                    Config::Unavailable(reason) => {
+                        return Err(ResolveError::Lookup(Cause::Detail(reason.clone())));
+                    }
+                };
+                drop(dns);
+                *slot = Some(Arc::clone(&built));
+                built
             }
         };
-        resolve(host, port, |domain| lookup_https(resolver, domain)).await
+        resolve(host, port, |domain| lookup_https(&resolver, domain)).await
+    }
+}
+
+/// Drops the cached hickory resolver and re-reads the system resolver
+/// configuration (unless overridden by a test) after a network switch.
+#[cfg(all(reactor, not(target_os = "android")))]
+pub(in crate::transport) fn refresh(inner: &Inner) {
+    *inner
+        .resolver
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    if !inner.dns_explicit {
+        let fresh = Config::system();
+        if let Config::Unavailable(reason) = &fresh {
+            tracing::warn!(
+                "system DNS resolver configuration unavailable after network change: {reason}"
+            );
+        }
+        *inner
+            .dns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
     }
 }
 

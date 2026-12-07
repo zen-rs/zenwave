@@ -185,6 +185,7 @@ impl NativeBackend {
     /// A response that switched the connection (a `101`, or a `2xx` to
     /// `CONNECT`) carries the connection's [`Upgrade`], and the connection
     /// leaves the pool: it no longer speaks HTTP.
+    #[cfg_attr(reactor, expect(clippy::too_many_arguments))]
     async fn send_h1(
         &self,
         origin: &Origin,
@@ -192,6 +193,7 @@ impl NativeBackend {
         send: H1Send,
         via: Via,
         reused: bool,
+        #[cfg(reactor)] network_generation: u64,
         deadlines: Deadlines,
     ) -> Result<Result<Response, http::Request<Body>>, Error> {
         let lease = H1Lease {
@@ -199,6 +201,8 @@ impl NativeBackend {
             via: via.clone(),
             origin: origin.clone(),
             pool: self.pool.clone(),
+            #[cfg(reactor)]
+            network_generation,
         };
         let replay = (reused && idempotent(request.method()))
             .then(|| replayable_request(&request))
@@ -504,13 +508,21 @@ impl Endpoint for NativeBackend {
                 .checkout(origin.clone(), want, timeouts.connect)
                 .await?;
             let sent = match granted {
-                Grant::H1 { send, via, reused } => {
+                Grant::H1 {
+                    send,
+                    via,
+                    reused,
+                    #[cfg(reactor)]
+                    network_generation,
+                } => {
                     self.send_h1(
                         &origin,
                         request,
                         send,
                         via,
                         reused && !retried,
+                        #[cfg(reactor)]
+                        network_generation,
                         timeouts.exchange,
                     )
                     .await?
@@ -570,6 +582,8 @@ struct H1Lease {
     via: Via,
     origin: Origin,
     pool: PoolHandle,
+    #[cfg(reactor)]
+    network_generation: u64,
 }
 
 impl H1Lease {
@@ -579,6 +593,8 @@ impl H1Lease {
                 origin: self.origin.clone(),
                 send,
                 via: self.via.clone(),
+                #[cfg(reactor)]
+                network_generation: self.network_generation,
             });
         }
     }
@@ -749,6 +765,8 @@ mod tests {
                 stopped(&io).await,
                 Via::Direct,
                 true,
+                #[cfg(reactor)]
+                0,
                 Deadlines::default(),
             )
             .await;
@@ -766,6 +784,8 @@ mod tests {
                 stopped(&io).await,
                 Via::Direct,
                 false,
+                #[cfg(reactor)]
+                0,
                 Deadlines::default(),
             )
             .await;

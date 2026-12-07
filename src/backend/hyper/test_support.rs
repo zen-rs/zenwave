@@ -728,7 +728,7 @@ pub async fn h3_connection(server: &H3Server) -> (Transport, H3Connection) {
     let transport = server.transport();
     let spawn = thread_spawn();
     let endpoint = transport
-        .quic_endpoint(spawn.clone())
+        .quic_endpoint(&spawn)
         .expect("client endpoint binds");
     let config = quic::client_config(transport.tls().client_config()).expect("QUIC client config");
     let connection = H3Connection::connect(endpoint, config, server.addr(), "localhost", &spawn)

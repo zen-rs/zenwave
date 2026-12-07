@@ -80,6 +80,10 @@ pub(crate) mod happy_eyeballs;
 pub(crate) mod hyper_io;
 #[cfg(tls_native)]
 pub(crate) mod native_tls_stream;
+// Cross-platform network path monitoring (Apple Network.framework, Android
+// ConnectivityManager, manual fallback).
+#[cfg(reactor)]
+pub mod network;
 // The OneCRL baseline, wrapped around the webpki verifiers (`tls` engine).
 #[cfg(onecrl)]
 mod onecrl;
@@ -107,6 +111,8 @@ pub(crate) mod tls;
 #[cfg(connector)]
 mod tunnel;
 
+#[cfg(reactor)]
+pub use network::{PathMonitor, PathSnapshot, PathStatus, PathWatcher};
 #[cfg(native)]
 pub use proxy::{Proxy, ProxyBuilder};
 
@@ -175,15 +181,36 @@ struct Inner {
     /// QUIC endpoint shared by h3 and WebTransport connections, bound on first use.
     #[cfg(quic_endpoint)]
     quic: once_cell::sync::OnceCell<quinn::Endpoint>,
+    /// Cancels the background path-change watcher that rebinds `quic` when this
+    /// transport drops, so the OS path monitor is released immediately.
+    #[cfg(all(reactor, quic_endpoint))]
+    quic_watcher_stop: std::sync::Mutex<Option<futures_channel::oneshot::Sender<()>>>,
     /// The resolver configuration read once at build; on Android the unit
     /// config — `DnsResolver` is configured by the OS.
-    #[cfg(https_lookup)]
+    #[cfg(all(https_lookup, not(target_os = "android")))]
+    dns: std::sync::RwLock<dns::Config>,
+    /// Whether `dns` was explicitly supplied (for tests) and should not be
+    /// overwritten by `Config::system()` on a network switch.
+    #[cfg(all(https_lookup, not(target_os = "android")))]
+    dns_explicit: bool,
+    #[cfg(all(https_lookup, target_os = "android"))]
     dns: dns::Config,
     /// The hickory resolver over `dns`, built on first lookup so its runtime
     /// takes the caller's [`Spawn`]; kept for its pooled name-server
-    /// connections and TTL response cache.
+    /// connections and TTL response cache, and cleared on network switch.
     #[cfg(all(https_lookup, not(target_os = "android")))]
-    resolver: once_cell::sync::OnceCell<dns::HickoryResolver>,
+    resolver: std::sync::Mutex<Option<Arc<dns::HickoryResolver>>>,
+    /// Network path monitor tracking OS interface switches and reachability.
+    #[cfg(reactor)]
+    path_monitor: network::PathMonitor,
+    /// Highest network generation already applied to this transport's shared
+    /// state (proxy, DNS resolver, hyper pool, shared QUIC endpoint).
+    #[cfg(reactor)]
+    observed_generation: std::sync::atomic::AtomicU64,
+    /// Hold dials while the network path is `Unsatisfied` (and forward to
+    /// `NSURLSessionConfiguration.waitsForConnectivity` on Apple).
+    #[cfg(reactor)]
+    waits_for_connectivity: bool,
     /// The native backend's pool on its own driver thread, one per runtime,
     /// started by the first `NativeBackend::new` over this transport.
     #[cfg(all(native_backend, feature = "native-compio"))]
@@ -320,8 +347,87 @@ impl Transport {
     /// The QUIC endpoint h3 and WebTransport connections share, bound on first
     /// use. `spawn` schedules the futures quinn drives in the background.
     #[cfg(quic_endpoint)]
-    pub(crate) fn quic_endpoint(&self, spawn: Spawn) -> Result<&quinn::Endpoint, Error> {
-        self.inner.quic.get_or_try_init(|| quic::endpoint(spawn))
+    pub(crate) fn quic_endpoint(&self, spawn: &Spawn) -> Result<&quinn::Endpoint, Error> {
+        let mut initialized = false;
+        let endpoint = self.inner.quic.get_or_try_init(|| {
+            initialized = true;
+            quic::endpoint(spawn.clone())
+        })?;
+        #[cfg(reactor)]
+        if initialized {
+            let weak = Arc::downgrade(&self.inner);
+            let mut watcher = self.inner.path_monitor.watcher();
+            let (stop_tx, mut stop_rx) = futures_channel::oneshot::channel::<()>();
+            *self
+                .inner
+                .quic_watcher_stop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stop_tx);
+            (spawn)(Box::pin(async move {
+                loop {
+                    let changed = watcher.changed();
+                    futures_util::pin_mut!(changed);
+                    match futures_util::future::select(changed, &mut stop_rx).await {
+                        futures_util::future::Either::Left((snapshot, _)) => {
+                            let Some(inner) = weak.upgrade() else {
+                                break;
+                            };
+                            inner.sync_network_change_to(snapshot.generation);
+                        }
+                        futures_util::future::Either::Right(_) => break,
+                    }
+                }
+            }));
+        }
+        Ok(endpoint)
+    }
+
+    /// The network path monitor attached to this transport.
+    #[cfg(reactor)]
+    #[must_use]
+    pub fn path_monitor(&self) -> &network::PathMonitor {
+        &self.inner.path_monitor
+    }
+
+    /// Whether dials wait for a satisfied network path while offline (and
+    /// whether `AppleBackend` enables `waitsForConnectivity`).
+    #[cfg(reactor)]
+    #[must_use]
+    pub fn waits_for_connectivity(&self) -> bool {
+        self.inner.waits_for_connectivity
+    }
+
+    /// Manually signals a network path transition (for platforms without an OS
+    /// path monitor, VPN toggles, or deterministic tests): bumps the monitor's
+    /// generation, wakes all watchers (including every `NativeBackend` pool),
+    /// evicts stale pooled connections, refreshes system proxy and DNS config,
+    /// and rebinds the shared QUIC endpoint if initialized.
+    #[cfg(reactor)]
+    pub fn notify_network_change(&self) {
+        self.inner.path_monitor.notify_change();
+        self.sync_network_change();
+    }
+
+    /// Applies any network generation transition observed by the path monitor
+    /// that has not yet been applied to this transport's shared state.
+    #[cfg(reactor)]
+    pub(crate) fn sync_network_change(&self) {
+        let generation = self.inner.path_monitor.snapshot().generation;
+        self.inner.sync_network_change_to(generation);
+    }
+
+    /// Waits for a satisfied network path when [`Self::waits_for_connectivity`]
+    /// is enabled and the current path is [`PathStatus::Unsatisfied`].
+    #[cfg(all(connector, feature = "hyper-backend"))]
+    pub(crate) async fn wait_for_connectivity(&self) {
+        if !self.inner.waits_for_connectivity {
+            return;
+        }
+        if self.inner.path_monitor.snapshot().status == PathStatus::Satisfied {
+            return;
+        }
+        let mut watcher = self.inner.path_monitor.watcher();
+        let _ = watcher.wait_satisfied().await;
     }
 
     /// A handle that does not keep the transport alive: a native pool holds
@@ -362,6 +468,45 @@ impl Transport {
         port: u16,
     ) -> Result<Option<dns::HttpsRecord>, crate::ResolveError> {
         dns::https_record(&self.inner, spawn, host, port).await
+    }
+}
+
+#[cfg(reactor)]
+impl Inner {
+    /// Applies network-change invalidations once per monotonic `generation`.
+    fn sync_network_change_to(&self, generation: u64) {
+        use std::sync::atomic::Ordering;
+
+        let mut observed = self.observed_generation.load(Ordering::Acquire);
+        while generation > observed {
+            match self.observed_generation.compare_exchange_weak(
+                observed,
+                generation,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.apply_network_change(generation);
+                    return;
+                }
+                Err(actual) => observed = actual,
+            }
+        }
+    }
+
+    fn apply_network_change(&self, generation: u64) {
+        tracing::debug!(generation, "applying network path transition on transport");
+        self.proxy.refresh_system();
+        #[cfg(all(connector, feature = "hyper-backend"))]
+        self.pool.on_network_change(generation);
+        #[cfg(all(https_lookup, not(target_os = "android")))]
+        dns::refresh(self);
+        #[cfg(quic_endpoint)]
+        if let Some(endpoint) = self.quic.get()
+            && let Err(error) = quic::rebind(endpoint)
+        {
+            tracing::warn!(%error, "QUIC endpoint rebind failed after network change");
+        }
     }
 }
 
@@ -422,6 +567,12 @@ pub struct TransportBuilder {
     /// Wraps the TLS verifier — tests observe what a handshake presents.
     #[cfg(all(test, tls_rustls))]
     verifier_wrap: Option<tls::VerifierWrap>,
+    /// Custom network path monitor; defaults to `network::system_monitor()`.
+    #[cfg(reactor)]
+    path_monitor: Option<network::PathMonitor>,
+    /// Whether dials hold while offline waiting for connectivity.
+    #[cfg(reactor)]
+    waits_for_connectivity: bool,
 }
 
 #[cfg(all(test, tls_rustls))]
@@ -464,6 +615,27 @@ impl TransportBuilder {
     #[must_use]
     pub fn proxy(mut self, proxy: Proxy) -> Self {
         self.proxy = Some(proxy);
+        self
+    }
+
+    /// Use an explicit [`PathMonitor`] instead of starting the default system
+    /// monitor (useful for sharing one monitor across transports or driving
+    /// transitions deterministically in tests).
+    #[cfg(reactor)]
+    #[must_use]
+    pub fn path_monitor(mut self, monitor: PathMonitor) -> Self {
+        self.path_monitor = Some(monitor);
+        self
+    }
+
+    /// Hold new connection dials while the network path is
+    /// [`PathStatus::Unsatisfied`] (bounded by the request's connect timeout),
+    /// and forward the setting to `NSURLSessionConfiguration.waitsForConnectivity`
+    /// on `apple-backend`. Default is `false`.
+    #[cfg(reactor)]
+    #[must_use]
+    pub const fn waits_for_connectivity(mut self, waits: bool) -> Self {
+        self.waits_for_connectivity = waits;
         self
     }
 
@@ -692,6 +864,8 @@ impl TransportBuilder {
             // `build` records the failure and `https_record` reports it
             // per lookup.
             #[cfg(all(https_lookup, not(target_os = "android")))]
+            let dns_explicit = self.dns.is_some();
+            #[cfg(all(https_lookup, not(target_os = "android")))]
             let dns = self.dns.unwrap_or_else(|| {
                 let config = dns::Config::system();
                 if let dns::Config::Unavailable(reason) = &config {
@@ -701,6 +875,10 @@ impl TransportBuilder {
             });
             #[cfg(all(https_lookup, target_os = "android"))]
             let dns = dns::Config;
+            #[cfg(reactor)]
+            let path_monitor = self.path_monitor.unwrap_or_else(PathMonitor::system);
+            #[cfg(reactor)]
+            let initial_generation = path_monitor.snapshot().generation;
             #[cfg(embedded_tls)]
             let embedded_tls = build_embedded_tls(
                 self.embedded_tls,
@@ -726,10 +904,22 @@ impl TransportBuilder {
                     pool: pool::Pool::new(),
                     #[cfg(quic_endpoint)]
                     quic: once_cell::sync::OnceCell::new(),
-                    #[cfg(https_lookup)]
+                    #[cfg(all(reactor, quic_endpoint))]
+                    quic_watcher_stop: std::sync::Mutex::new(None),
+                    #[cfg(all(https_lookup, not(target_os = "android")))]
+                    dns: std::sync::RwLock::new(dns),
+                    #[cfg(all(https_lookup, not(target_os = "android")))]
+                    dns_explicit,
+                    #[cfg(all(https_lookup, target_os = "android"))]
                     dns,
                     #[cfg(all(https_lookup, not(target_os = "android")))]
-                    resolver: once_cell::sync::OnceCell::new(),
+                    resolver: std::sync::Mutex::new(None),
+                    #[cfg(reactor)]
+                    path_monitor,
+                    #[cfg(reactor)]
+                    observed_generation: std::sync::atomic::AtomicU64::new(initial_generation),
+                    #[cfg(reactor)]
+                    waits_for_connectivity: self.waits_for_connectivity,
                     #[cfg(all(native_backend, feature = "native-compio"))]
                     native_compio: std::sync::OnceLock::new(),
                     #[cfg(all(native_backend, feature = "native-tokio"))]

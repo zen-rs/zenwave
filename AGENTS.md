@@ -111,6 +111,7 @@ src/
     dns/runtime.rs — hickory RuntimeProvider on async-io/async-net
     dns/android.rs — android.net.DnsResolver.rawQuery over JNI
     quic.rs       — quinn::Runtime on async-io, shared QUIC endpoint (http3 and webtransport features)
+    network.rs    — network path monitoring re-exports (`PathMonitor`, `PathWatcher`, `PathSnapshot`, `PathStatus`)
     android.rs    — hands the JVM from ndk-context to the platform verifier
   ext.rs          — ResponseExt trait (into_json, into_string, etc.)
   cache.rs        — HTTP caching middleware (Cache-Control, ETag)

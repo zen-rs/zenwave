@@ -127,7 +127,11 @@ impl AppleBackend {
         let session = if let Some(session) = sessions.get(&key) {
             session.handle()
         } else {
-            let session = Session::open(&key, self.transport.extra_roots())?;
+            let session = Session::open(
+                &key,
+                self.transport.extra_roots(),
+                self.transport.waits_for_connectivity(),
+            )?;
             let handle = session.handle();
             sessions.insert(key, session);
             handle
@@ -338,7 +342,11 @@ unsafe impl Send for Session {}
 unsafe impl Sync for Session {}
 
 impl Session {
-    fn open(key: &SessionKey, extra_roots: &[CertificateDer<'static>]) -> Result<Self, Error> {
+    fn open(
+        key: &SessionKey,
+        extra_roots: &[CertificateDer<'static>],
+        waits_for_connectivity: bool,
+    ) -> Result<Self, Error> {
         let anchors = extra_roots
             .iter()
             .map(|der| SecCertificate::from_der(der))
@@ -360,6 +368,8 @@ impl Session {
             let _: () = msg_send![*config, setHTTPCookieStorage: nil];
             let _: () = msg_send![*config, setHTTPCookieAcceptPolicy: 0isize];
             let _: () = msg_send![*config, setHTTPShouldSetCookies: NO];
+            let waits: BOOL = if waits_for_connectivity { YES } else { NO };
+            let _: () = msg_send![*config, setWaitsForConnectivity: waits];
             match key {
                 SessionKey::System => {}
                 SessionKey::Direct => {
