@@ -98,7 +98,7 @@ extern crate alloc;
 #[cfg(all(
     not(browser),
     any(feature = "onecrl", feature = "public-suffix"),
-    not(embedded_tls_ecdsa)
+    not(any(embedded_tls_ecdsa, wt_quinn, wt_h3))
 ))]
 use sha2 as _;
 
@@ -110,6 +110,21 @@ use sha2 as _;
 compile_error!(
     "`hyper-backend` and `ws` need a TLS engine: enable `rustls` (default) or `native-tls`."
 );
+
+#[cfg(all(reactor, feature = "webtransport", not(feature = "rustls-engine")))]
+compile_error!(
+    "`webtransport` on native targets requires rustls (enable `rustls-ring`, `rustls`, or `native-backend`)."
+);
+
+#[cfg(all(not(has_std), feature = "webtransport"))]
+compile_error!("`webtransport` requires `std` and is not supported on `no_std` embedded targets.");
+
+#[cfg(all(
+    target_os = "wasi",
+    feature = "webtransport",
+    not(feature = "native-http3")
+))]
+compile_error!("`webtransport` on WASI requires the `native-http3` feature.");
 
 pub mod backend;
 pub use auth::{BasicAuth, BearerAuth};
@@ -169,6 +184,9 @@ pub mod multipart;
 /// Websocket utilities (requires the `ws` feature).
 #[cfg(feature = "ws")]
 pub mod websocket;
+/// Cross-platform WebTransport client (requires the `webtransport` feature).
+#[cfg(wt_any)]
+pub mod webtransport;
 
 pub use ext::ResponseExt;
 pub use status::ErrorForStatus;

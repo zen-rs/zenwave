@@ -1044,6 +1044,7 @@ mod tests {
             E: executor_core::LocalExecutor,
         {
             let issued = issue("zenwave tls ocsp test CA");
+            #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let builder = rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()

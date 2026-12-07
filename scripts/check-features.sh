@@ -34,8 +34,8 @@ with_engine() {
   # Every combination needs both a backend and a connector (`hyper-backend`
   # or `ws`) that compiles the engine against it.
   local include="$backends,ws,http2"
-  # http3 needs QUIC-capable TLS, so it only exists in the rustls slice.
-  [[ "$1" == rustls ]] && include="$include,http3"
+  # http3 and webtransport need QUIC-capable TLS, so they only exist in the rustls slice.
+  [[ "$1" == rustls ]] && include="$include,http3,webtransport"
   "${powerset[@]}" --features "$1" \
     --include-features "$include" --at-least-one-of "$backends" \
     --at-least-one-of "hyper-backend,ws" \
@@ -72,7 +72,8 @@ native() {
   echo "::endgroup::"
 
   echo "::group::native and embedded backends beside the default features"
-  cargo clippy --all-targets --features native-compio,native-tokio,native-http2,native-http3,native-kernel-tls,embedded-tls12,embedded-tls-ecdsa -- -D warnings
+  cargo clippy --all-targets --features native-compio,native-tokio,native-http2,native-http3,native-kernel-tls,webtransport,embedded-tls12,embedded-tls-ecdsa -- -D warnings
+  cargo clippy --all-targets --no-default-features --features native-compio,native-http3,webtransport -- -D warnings
   echo "::endgroup::"
 
   echo "::group::embedded no_std + alloc backend"

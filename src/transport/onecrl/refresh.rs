@@ -522,7 +522,9 @@ mod tests {
     /// returns the port. Each connection is closed once the handshake lands —
     /// the client only needs the verification verdict.
     fn serve_tls(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> u16 {
-        let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        #[allow(deprecated)]
+        let provider = Arc::new(ring::default_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("protocol versions")
             .with_no_client_auth()

@@ -128,6 +128,11 @@ pub enum Error {
     #[error("websocket error: {0}")]
     WebSocket(#[from] WebSocketErrorKind),
 
+    /// WebTransport error.
+    #[cfg(wt_any)]
+    #[error("webtransport error: {0}")]
+    WebTransport(#[from] WebTransportErrorKind),
+
     /// I/O error (file operations, etc.).
     #[cfg(has_std)]
     #[error("I/O error: {0}")]
@@ -818,6 +823,19 @@ pub enum WebSocketErrorKind {
     ConnectionFailed(String),
 }
 
+/// WebTransport-related errors wrapped inside [`Error::WebTransport`].
+#[cfg(wt_any)]
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct WebTransportErrorKind(Box<crate::webtransport::WebTransportError>);
+
+#[cfg(wt_any)]
+impl From<crate::webtransport::WebTransportError> for WebTransportErrorKind {
+    fn from(error: crate::webtransport::WebTransportError) -> Self {
+        Self(Box::new(error))
+    }
+}
+
 impl Error {
     /// A TLS configuration failure: the engine could not be built from the
     /// transport's settings.
@@ -1015,6 +1033,8 @@ impl Error {
             #[cfg(has_std)]
             Self::Download(_) => ErrorKind::Download,
             Self::WebSocket(_) => ErrorKind::WebSocket,
+            #[cfg(wt_any)]
+            Self::WebTransport(_) => ErrorKind::WebTransport,
             #[cfg(has_std)]
             Self::Io(_) => ErrorKind::Io,
             Self::Other(_) => ErrorKind::Other,
@@ -1056,6 +1076,8 @@ pub enum ErrorKind {
     Download,
     /// WebSocket error
     WebSocket,
+    /// WebTransport error
+    WebTransport,
     /// I/O error
     Io,
     /// Other/uncategorized error
@@ -1079,6 +1101,7 @@ impl fmt::Display for ErrorKind {
             Self::OAuth2 => write!(f, "oauth2"),
             Self::Download => write!(f, "download"),
             Self::WebSocket => write!(f, "websocket"),
+            Self::WebTransport => write!(f, "webtransport"),
             Self::Io => write!(f, "io"),
             Self::Other => write!(f, "other"),
         }
@@ -1101,6 +1124,8 @@ impl http_kit::HttpError for Error {
                 | DownloadErrorKind::SizeMismatch { .. }
                 | DownloadErrorKind::BodyRead(_),
             ) => StatusCode::BAD_GATEWAY,
+            #[cfg(wt_any)]
+            Self::WebTransport(wt) => wt.0.status(),
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

@@ -588,6 +588,7 @@ mod tests {
     impl SecureRandom for CountingRng<'_> {
         fn fill(&self, buf: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
             self.0.fetch_add(1, Ordering::Relaxed);
+            #[allow(deprecated)]
             rustls::crypto::ring::default_provider()
                 .secure_random
                 .fill(buf)
@@ -644,6 +645,7 @@ mod tests {
         );
 
         let time_provider: Arc<dyn rustls::time_provider::TimeProvider> = Arc::new(FixedTime(now));
+        #[allow(deprecated)]
         let ring_provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut srv_cfg =
             rustls::ServerConfig::builder_with_details(ring_provider, Arc::clone(&time_provider))

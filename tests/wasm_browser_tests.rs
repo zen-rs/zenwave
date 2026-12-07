@@ -177,4 +177,50 @@ mod wasm_tests {
 
         socket.close().await.unwrap();
     }
+
+    /// WebTransport validates URI scheme/host on the browser target without
+    /// requiring `--cfg=web_sys_unstable_apis`, and converts errors into
+    /// `zenwave::Error`.
+    #[wasm_bindgen_test]
+    #[cfg(feature = "webtransport")]
+    async fn wasm_webtransport_validates_uri_and_config() {
+        use zenwave::webtransport::{
+            CongestionControl, WebTransportConfig, WebTransportError, connect_with,
+        };
+
+        let cfg = WebTransportConfig::default()
+            .with_congestion_control(CongestionControl::LowLatency)
+            .with_protocols(["chat-v1"]);
+
+        let scheme_err = connect_with(
+            "http://127.0.0.1:443/wt",
+            &zenwave::Transport::system(),
+            cfg.clone(),
+        )
+        .await
+        .expect_err("non-https URI must be rejected");
+        assert!(matches!(
+            scheme_err,
+            WebTransportError::UnsupportedScheme(ref s) if s == "http"
+        ));
+        let top_err: zenwave::Error = scheme_err.into();
+        assert_eq!(top_err.kind(), zenwave::error::ErrorKind::WebTransport);
+
+        let invalid_authority =
+            connect_with("https:///wt", &zenwave::Transport::system(), cfg.clone())
+                .await
+                .expect_err("empty authority must be rejected");
+        assert!(matches!(
+            invalid_authority,
+            WebTransportError::InvalidUri(_)
+        ));
+
+        let missing_scheme = connect_with("/wt", &zenwave::Transport::system(), cfg)
+            .await
+            .expect_err("relative URI without scheme must be rejected");
+        assert!(matches!(
+            missing_scheme,
+            WebTransportError::InvalidTarget(_)
+        ));
+    }
 }

@@ -267,3 +267,27 @@ fn native_backend_wires_host_capabilities() {
         pool.run_until(async { client.get("https://example.com/").expect("valid URI").await });
     assert!(result.is_err());
 }
+
+#[cfg(all(feature = "native-http3", feature = "webtransport"))]
+#[test]
+fn wasi_webtransport_connect_on_links() {
+    use zenwave::webtransport::{WebTransportConfig, connect_on};
+
+    let mut pool = LocalPool::new();
+    let spawner = Spawner(pool.spawner());
+    let Ok(transport) = Transport::builder().proxy(Proxy::none()).build() else {
+        return;
+    };
+    let result = pool.run_until(async {
+        connect_on(
+            "https://example.com/wt",
+            &transport,
+            WebTransportConfig::default(),
+            Host,
+            &Host,
+            &spawner,
+        )
+        .await
+    });
+    assert!(result.is_err());
+}

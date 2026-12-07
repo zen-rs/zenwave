@@ -8,6 +8,8 @@
 //! [`Spawn`] supplied by the caller, so the backend keeps owning how its
 //! connection drivers run.
 
+#[cfg(http3)]
+use std::time::Duration;
 use std::{
     fmt,
     future::Future,
@@ -16,14 +18,15 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
-    time::Duration,
 };
 
 use async_io::Async;
 use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
 
 use super::Spawn;
-use crate::{Cause, Error};
+#[cfg(http3)]
+use crate::Cause;
+use crate::Error;
 
 /// `quinn::Runtime` over async-io: `async_io::Timer` for timers, an
 /// `Async<UdpSocket>` wrapper for datagrams, `spawn` for tasks.
@@ -207,6 +210,7 @@ pub fn endpoint(spawn: Spawn) -> Result<quinn::Endpoint, Error> {
 /// How long a QUIC connection may sit without packets before the endpoint
 /// closes it — the dead-peer detector. This is quinn's default, restated
 /// explicitly so [`QUIC_KEEP_ALIVE_INTERVAL`] can be justified against it.
+#[cfg(http3)]
 const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often an otherwise-quiet QUIC connection sends a keep-alive packet.
@@ -216,15 +220,18 @@ const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// of [`QUIC_MAX_IDLE_TIMEOUT`] survives two lost keep-alives. Without it a
 /// request whose response takes longer than the idle timeout to start dies
 /// mid-wait even though nothing is wrong with the connection (#93).
+#[cfg(http3)]
 const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Per-stream QUIC receive window (`16 MiB`): sustains >850 Mbps on a single
 /// stream at 150 ms RTT (versus quinn's 1.25 MB default) while the connection
 /// `receive_window` remains `quinn::VarInt::MAX`.
+#[cfg(http3)]
 const QUIC_STREAM_RECEIVE_WINDOW: quinn::VarInt = quinn::VarInt::from_u32(16 * 1024 * 1024);
 
 /// QUIC client TLS derived from the transport's shared rustls configuration:
 /// the same verifier and extra roots, with ALPN fixed to `h3`.
+#[cfg(http3)]
 pub fn client_config(base: &rustls::ClientConfig) -> Result<quinn::ClientConfig, Error> {
     client_config_with_timeouts(base, QUIC_MAX_IDLE_TIMEOUT, Some(QUIC_KEEP_ALIVE_INTERVAL))
 }
@@ -232,6 +239,7 @@ pub fn client_config(base: &rustls::ClientConfig) -> Result<quinn::ClientConfig,
 /// `client_config` with the idle and keep-alive durations passed in — the
 /// tests shrink them so the wait stays short, and `None` keep-alive is the
 /// negative control.
+#[cfg(http3)]
 fn client_config_with_timeouts(
     base: &rustls::ClientConfig,
     max_idle_timeout: Duration,
@@ -255,7 +263,7 @@ fn client_config_with_timeouts(
     Ok(config)
 }
 
-#[cfg(test)]
+#[cfg(all(test, http3))]
 mod tests {
     use std::time::Duration;
 

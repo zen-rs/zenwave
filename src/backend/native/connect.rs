@@ -857,16 +857,17 @@ mod tests {
         leaf.not_before = now - TimeDelta::days(1);
         leaf.not_after = now + TimeDelta::days(30);
         let leaf = leaf.signed_by(&leaf_key, &issuer).expect("sign leaf");
-        let mut config =
-            rustls::ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("default versions")
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![leaf.der().clone()],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-                )
-                .expect("server certificate");
+        #[allow(deprecated)]
+        let provider = Arc::new(ring::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("default versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+            )
+            .expect("server certificate");
         config.alpn_protocols = alpn_protocols.iter().map(|alpn| alpn.to_vec()).collect();
         let transport = Transport::builder()
             .proxy(Proxy::none())

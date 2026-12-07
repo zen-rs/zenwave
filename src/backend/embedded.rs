@@ -2359,6 +2359,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap(),
         );
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let time_provider: Arc<dyn rustls::time_provider::TimeProvider> =
             Arc::new(FixedTimeProvider(now));
@@ -2604,6 +2605,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap(),
         );
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let time_provider: Arc<dyn rustls::time_provider::TimeProvider> =
             Arc::new(FixedTimeProvider(now));

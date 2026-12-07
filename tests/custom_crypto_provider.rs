@@ -16,6 +16,7 @@ fn requires_and_uses_process_default_crypto_provider() {
         "expected CryptoProvider message, got: {rendered}"
     );
 
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("process-default CryptoProvider installs once");

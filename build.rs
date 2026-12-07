@@ -1,7 +1,7 @@
 //! Emits `cfg` aliases so platform and feature conditions read the same everywhere.
 use cfg_aliases::cfg_aliases;
 #[cfg(all(
-    feature = "embedded-tls-ecdsa",
+    any(feature = "embedded-tls-ecdsa", feature = "webtransport"),
     not(any(feature = "onecrl", feature = "public-suffix"))
 ))]
 use sha2 as _;
@@ -131,7 +131,11 @@ fn main() {
         )) },
         // What every connector shares: the proxy route, happy eyeballs,
         // SOCKS5 and the TLS verifier configuration.
-        dialer: { any(connector, all(native, feature = "native-backend")) },
+        dialer: { any(
+            connector,
+            all(native, feature = "native-backend"),
+            all(reactor, feature = "webtransport", feature = "rustls-engine")
+        ) },
         // The backend on http-kit-io's owned-buffer sockets; `native_driver`
         // when it also carries a runtime of its own for callers on none (the
         // driver runtimes need an OS reactor).
@@ -166,6 +170,15 @@ fn main() {
         // QUIC transport and the h3 connection type exist only where the
         // shared connector, the hyper backend and the rustls engine do.
         http3: { all(connector, feature = "hyper-backend", feature = "http3") },
+        // WebTransport client paths: browser W3C API, native quinn over
+        // async-io, and `http-kit-h3` (native thread-per-core and WASI).
+        wt_browser: { all(browser, feature = "webtransport") },
+        wt_quinn: { all(reactor, tls_rustls, feature = "webtransport") },
+        wt_h3: { all(native_h3, feature = "webtransport") },
+        wt_any: { any(wt_browser, wt_quinn, wt_h3) },
+        // Shared quinn QUIC endpoint on `Transport` (used by hyper HTTP/3 and
+        // native `quinn` WebTransport).
+        quic_endpoint: { any(http3, wt_quinn) },
         // HTTP/3 discovery (Alt-Svc, HTTPS records), shared by both h3 paths.
         https_rr: { any(http3, native_h3) },
         // The HTTPS record lookup machinery (hickory or `DnsResolver`, the

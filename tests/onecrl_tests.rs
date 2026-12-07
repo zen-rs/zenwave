@@ -80,7 +80,9 @@ fn throwaway_ca() -> (Certificate, Issuer<'static, KeyPair>) {
 /// `key` over TLS and answering each completed handshake with one canned
 /// HTTP/1.1 response.
 fn serve(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> SocketAddr {
-    let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    #[allow(deprecated)]
+    let provider = Arc::new(ring::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
         .with_no_client_auth()

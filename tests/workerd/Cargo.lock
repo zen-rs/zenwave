@@ -578,11 +578,10 @@ dependencies = [
 
 [[package]]
 name = "compio-buf"
-version = "0.8.3"
-source = "git+https://github.com/lexoliu/compio?branch=skyzen#23ce721e472045310d6bf09894836698d8914ae9"
+version = "0.9.0-beta.1"
+source = "git+https://github.com/lexoliu/compio?branch=skyzen-0.20#0ba6d5dbf4cc05461d329bed8e5d1688e4ac26d4"
 dependencies = [
  "bytes",
- "libc",
 ]
 
 [[package]]
@@ -1615,7 +1614,7 @@ dependencies = [
 [[package]]
 name = "http-kit"
 version = "0.8.3"
-source = "git+https://github.com/zen-rs/http-kit?branch=main#09e220c2693e1a1e59203b3f21c57e4eee4e4ec3"
+source = "git+https://github.com/zen-rs/http-kit?branch=main#b95d8284968438aa787a3d39b7b23197cb66d052"
 dependencies = [
  "bytes",
  "bytestr",
@@ -1634,7 +1633,7 @@ dependencies = [
 [[package]]
 name = "http-kit-h1"
 version = "0.6.3"
-source = "git+https://github.com/zen-rs/http-kit?branch=main#09e220c2693e1a1e59203b3f21c57e4eee4e4ec3"
+source = "git+https://github.com/zen-rs/http-kit?branch=main#b95d8284968438aa787a3d39b7b23197cb66d052"
 dependencies = [
  "async-channel 2.5.0",
  "bytes",
@@ -1651,7 +1650,7 @@ dependencies = [
 [[package]]
 name = "http-kit-io"
 version = "0.7.0"
-source = "git+https://github.com/zen-rs/http-kit?branch=main#09e220c2693e1a1e59203b3f21c57e4eee4e4ec3"
+source = "git+https://github.com/zen-rs/http-kit?branch=main#b95d8284968438aa787a3d39b7b23197cb66d052"
 dependencies = [
  "bytes",
  "compio-buf",

@@ -40,7 +40,7 @@ use core::fmt;
 use core::time::Duration;
 #[cfg(unix_socket)]
 use std::path::{Path, PathBuf};
-#[cfg(any(all(connector, feature = "hyper-backend"), https_lookup))]
+#[cfg(any(all(connector, feature = "hyper-backend"), https_lookup, quic_endpoint))]
 use std::{future::Future, pin::Pin};
 
 #[cfg(extra_roots)]
@@ -89,9 +89,8 @@ mod onecrl;
 pub(crate) mod pool;
 #[cfg(native)]
 pub mod proxy;
-// Consumed by the hyper backend's h3 connections and, for the endpoint, the
-// connection pool.
-#[cfg(http3)]
+// Consumed by the hyper backend's h3 connections and native WebTransport.
+#[cfg(quic_endpoint)]
 pub(crate) mod quic;
 // Which legs a connection takes through the proxy rules, for every connector.
 #[cfg(dialer)]
@@ -114,13 +113,17 @@ pub use proxy::{Proxy, ProxyBuilder};
 /// Schedules the futures a DNS resolver or QUIC driver runs in the
 /// background. The backend supplies its own spawner so that work runs
 /// wherever connection drivers already run; `dns` and `quic` share it.
-#[cfg(https_lookup)]
+#[cfg(any(https_lookup, quic_endpoint))]
 pub(crate) type Spawn = Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send>>) + Send + Sync>;
 
 /// Runs `future` to completion on a thread of its own, on async-io's
 /// reactor: the background work of a caller that has no executor of its
 /// own to hand it.
-#[cfg(any(all(connector, feature = "hyper-backend"), all(native_h3, getaddrinfo)))]
+#[cfg(any(
+    all(connector, feature = "hyper-backend"),
+    all(native_h3, getaddrinfo),
+    quic_endpoint
+))]
 pub(crate) fn spawn_thread(future: Pin<Box<dyn Future<Output = ()> + Send>>) {
     std::thread::spawn(move || async_io::block_on(future));
 }
@@ -169,8 +172,8 @@ struct Inner {
     /// Connections the hyper backend reuses, keyed by origin.
     #[cfg(all(connector, feature = "hyper-backend"))]
     pool: pool::Pool,
-    /// QUIC endpoint shared by every h3 connection, bound on first use.
-    #[cfg(http3)]
+    /// QUIC endpoint shared by h3 and WebTransport connections, bound on first use.
+    #[cfg(quic_endpoint)]
     quic: once_cell::sync::OnceCell<quinn::Endpoint>,
     /// The resolver configuration read once at build; on Android the unit
     /// config — `DnsResolver` is configured by the OS.
@@ -314,9 +317,9 @@ impl Transport {
         &self.inner.pool
     }
 
-    /// The QUIC endpoint h3 connections share, bound on first use. `spawn`
-    /// schedules the futures quinn drives in the background.
-    #[cfg(http3)]
+    /// The QUIC endpoint h3 and WebTransport connections share, bound on first
+    /// use. `spawn` schedules the futures quinn drives in the background.
+    #[cfg(quic_endpoint)]
     pub(crate) fn quic_endpoint(&self, spawn: Spawn) -> Result<&quinn::Endpoint, Error> {
         self.inner.quic.get_or_try_init(|| quic::endpoint(spawn))
     }
@@ -721,7 +724,7 @@ impl TransportBuilder {
                     embedded_tls,
                     #[cfg(all(connector, feature = "hyper-backend"))]
                     pool: pool::Pool::new(),
-                    #[cfg(http3)]
+                    #[cfg(quic_endpoint)]
                     quic: once_cell::sync::OnceCell::new(),
                     #[cfg(https_lookup)]
                     dns,
