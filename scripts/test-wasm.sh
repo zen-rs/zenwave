@@ -19,10 +19,6 @@ cargo build --manifest-path "$ROOT/tests/fixture-server/Cargo.toml"
 
 FIXTURE_DIR="$(mktemp -d)"
 mkfifo "$FIXTURE_DIR/out"
-# Deterministic loopback port (overridable via ZENWAVE_TEST_PORT) so the
-# compile-time `ZENWAVE_TEST_BASE_URL` baked into `zenwave-test-fixture` stays
-# stable across cached CI runs (water-rs/stow#1857).
-export ZENWAVE_TEST_PORT="${ZENWAVE_TEST_PORT:-18765}"
 "$ROOT/tests/fixture-server/target/debug/zenwave-test-fixture" \
   >"$FIXTURE_DIR/out" 2>"$FIXTURE_DIR/err.log" &
 FIXTURE_PID=$!

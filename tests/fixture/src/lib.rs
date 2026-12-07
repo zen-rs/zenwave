@@ -80,12 +80,6 @@ mod local {
     pub fn websocket_uri(path: &str) -> String {
         httpbin_uri(path).replacen("http://", "ws://", 1)
     }
-
-    /// The fixture URL with the `https://` scheme, for WebTransport URI tests.
-    #[allow(dead_code)]
-    pub fn webtransport_uri(path: &str) -> String {
-        httpbin_uri(path).replacen("http://", "https://", 1)
-    }
 }
 
 #[cfg(target_arch = "wasm32")]
