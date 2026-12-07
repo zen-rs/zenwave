@@ -185,7 +185,7 @@ impl NativeBackend {
     /// A response that switched the connection (a `101`, or a `2xx` to
     /// `CONNECT`) carries the connection's [`Upgrade`], and the connection
     /// leaves the pool: it no longer speaks HTTP.
-    #[expect(clippy::too_many_arguments)]
+    #[cfg_attr(reactor, expect(clippy::too_many_arguments))]
     async fn send_h1(
         &self,
         origin: &Origin,

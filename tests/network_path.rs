@@ -14,6 +14,12 @@
     )
 ))]
 
+#[cfg(any(
+    feature = "hyper-backend",
+    feature = "native-compio",
+    feature = "native-tokio"
+))]
+use std::time::Duration;
 use std::{
     io::{Read as _, Write as _},
     net::{SocketAddr, TcpListener},
@@ -22,7 +28,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
 };
 
 const CJK_BODY: &str = "你好こんにちは안녕하세요";

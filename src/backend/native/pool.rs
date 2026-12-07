@@ -757,6 +757,8 @@ impl<I: NativeIo, R: NativeResolve> Pool<I, R> {
             #[cfg(native_h3)]
             let mut migrations = Vec::new();
             for (origin, entry) in &mut self.origins {
+                #[cfg(not(native_h3))]
+                let _ = origin;
                 entry.idle.clear();
                 #[cfg(native_h2)]
                 {
