@@ -17,30 +17,14 @@ Upstream [`http`](https://crates.io/crates/http) `1.5.0` defines a `std` feature
 
  Cargo applies `[patch.crates-io]` only at the **workspace root** `Cargo.toml` — patches in library dependencies are ignored by downstream builds.
 
-### 1. Depending on `zenwave` from Git (`main`)
-
 ```toml
 [dependencies]
-zenwave = { git = "https://github.com/zen-rs/zenwave", branch = "main", default-features = false, features = [
+zenwave = { version = "0.13", default-features = false, features = [
     "embedded-tls-ecdsa", # or "embedded-tls" / "embedded-backend"
 ] }
 
 [patch.crates-io]
 http = { git = "https://github.com/lexoliu/http", branch = "v1.5-no-std" }
-```
-
-### 2. Depending on a released `zenwave` version
-
-If your firmware pins a crates.io release before the next `http-kit` release is cut, patch `http-kit` and `http-kit-h1` alongside `http`:
-
-```toml
-[dependencies]
-zenwave = { version = "0.12", default-features = false, features = ["embedded-tls"] }
-
-[patch.crates-io]
-http = { git = "https://github.com/lexoliu/http", branch = "v1.5-no-std" }
-http-kit = { git = "https://github.com/zen-rs/http-kit", branch = "main" }
-http-kit-h1 = { git = "https://github.com/zen-rs/http-kit", branch = "main" }
 ```
 
 `v1.5-no-std` branches directly off the released `v1.5.0` tag of `hyperium/http`, keeping `std` builds byte-for-byte compatible when host tools or proc-macros in the same workspace resolve `http` with default features. Once upstream `http` publishes `no_std + alloc` support, remove the `http` line from `[patch.crates-io]` with no code changes.
