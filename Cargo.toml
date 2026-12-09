@@ -38,7 +38,7 @@ include = [
 ]
 
 [dependencies]
-http-kit = { version = "0.8.3", default-features = false, features = ["json", "ws"] }
+http-kit = { version = "0.9.0", default-features = false, features = ["json", "ws"] }
 serde = { version = "1.0.229", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
@@ -329,7 +329,7 @@ public-suffix = [
 
 # The browser and Workers Fetch backend: wasm32 without a WASI host.
 [target.'cfg(all(target_arch = "wasm32", not(target_os = "wasi")))'.dependencies]
-http-kit = { version = "0.8.3", default-features = false, features = ["std", "json", "form", "cookie", "ws"] }
+http-kit = { version = "0.9.0", default-features = false, features = ["std", "json", "form", "cookie", "ws"] }
 http = { version = "1.5.0", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "io", "sink"] }
 futures-channel = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
@@ -388,11 +388,11 @@ time = "0.3.55"
 [target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
 executor-core = { version = "0.7.3", optional = true }
 # The native backend: owned-buffer sockets, HTTP/1.1, HTTP/2, HTTP/3 and TLS on them.
-http-kit-io = { version = "0.7.0", optional = true }
-http-kit-h1 = { version = "0.6.3", default-features = false, optional = true }
-http-kit-h2 = { version = "0.1.0", optional = true }
-http-kit-h3 = { version = "0.6.3", optional = true }
-http-kit-tls = { version = "0.4.3", optional = true }
+http-kit-io = { version = "0.9.0", optional = true }
+http-kit-h1 = { version = "0.9.0", default-features = false, optional = true }
+http-kit-h2 = { version = "0.9.0", optional = true }
+http-kit-h3 = { version = "0.9.0", optional = true }
+http-kit-tls = { version = "0.9.0", optional = true }
 futures-rustls = { version = "0.26.0", optional = true, default-features = false, features = ["tls12"] }
 rustls = { version = "0.23.46", optional = true, default-features = false }
 rustls-pki-types = { version = "1.15.1", default-features = false, features = ["alloc"], optional = true }
