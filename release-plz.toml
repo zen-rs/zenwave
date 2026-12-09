@@ -11,3 +11,4 @@ publish_allow_dirty = true
 
 [[package]]
 name = "zenwave"
+git_tag_name = "v{{ version }}"
