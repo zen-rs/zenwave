@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/zen-rs/zenwave/compare/v0.13.0...v0.14.0) - 2026-12-09
+
+### Other
+
+- *(deps)* [**breaking**] update http-kit crates to 0.9.0
+- *(release)* set explicit v-prefixed git_tag_name in release-plz.toml
+
 ## [0.13.0](https://github.com/zen-rs/zenwave/compare/zenwave-v0.12.0...zenwave-v0.13.0) - 2026-12-07
 
 ### Added
