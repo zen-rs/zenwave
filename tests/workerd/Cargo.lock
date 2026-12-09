@@ -1611,9 +1611,9 @@ dependencies = [
 
 [[package]]
 name = "http-kit"
-version = "0.8.3"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4e048983bffd7694c1e9f878facf0d56c97ad87f7670fae3e139cafbeba48b5"
+checksum = "e649ae86b6d0263265024a61b89b6ecb522988b2acbe4a87f58feb093417b3ac"
 dependencies = [
  "bytes",
  "bytestr",
@@ -1631,15 +1631,15 @@ dependencies = [
 
 [[package]]
 name = "http-kit-h1"
-version = "0.6.3"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "feadb3addbf3e30240b2c0707e58d3c446440b65dd5f91933569ed788b003b2d"
+checksum = "7c765300e33c9d51379544f201cd2f21620de3d63bc6edb1f13682595d29d6fc"
 dependencies = [
  "async-channel 2.5.0",
  "bytes",
  "futures-lite 2.7.0",
  "http",
- "http-kit 0.8.3",
+ "http-kit 0.9.0",
  "http-kit-io",
  "httparse",
  "httpdate",
@@ -1649,9 +1649,9 @@ dependencies = [
 
 [[package]]
 name = "http-kit-io"
-version = "0.7.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5d4d1c93789d3559deaf32183e834486cecdc7194973ec71e461b8ad637f5fb"
+checksum = "cfd570175eb9f5e2515f68f8d3294bf452ec2bd0efc4d7c70da48c3fe6f23364"
 dependencies = [
  "bytes",
  "compio-buf",
@@ -4801,7 +4801,7 @@ dependencies = [
 
 [[package]]
 name = "zenwave"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "arc-swap",
  "async-channel 2.5.0",
@@ -4831,7 +4831,7 @@ dependencies = [
  "hickory-resolver",
  "http",
  "http-body-util",
- "http-kit 0.8.3",
+ "http-kit 0.9.0",
  "http-kit-h1",
  "http-kit-io",
  "httpdate",
